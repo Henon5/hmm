@@ -1,0 +1,33 @@
+# Secrets & local data — never commit (#6)
+PhoneRemote_settings.json
+PhoneRemote_settings.js
+PhoneRemote_history.txt
+PhoneRemote.log
+PhoneRemote_new.py
+PhoneRemote.py.bak-*
+*.bak-*
+_auto_update.bat
+
+# Build artifacts
+*.exe
+*.spec
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual envs & tooling
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
