@@ -1,5 +1,27 @@
 # Changelog
 
+## 6.7 — 2026-12-25
+
+### Android tablet: physical keyboard now types directly, with no text box (#28)
+- **Bug:** Android Chrome often delivers Bluetooth/USB keyboard events only to a focused element. The page had no focusable target, so keys could be lost even though the tablet was in tablet view.
+- An **invisible focus catcher** (a `<div tabindex="-1">`, never an `<input>`) is focused after login, taps, window focus and returning to the tab. It shows nothing and never opens an on-screen keyboard.
+- Keydown is captured on both `window` and `document`; a handled-once guard prevents the same propagated event from being sent twice.
+- Typing still stops at real local fields (`<input>`/`<textarea>`) and while Settings is open. Tab, Backspace, Space and arrow keys are prevented from driving the tablet browser instead of the PC.
+
+### Touch drags can no longer get stuck (#28)
+- The mirror, mouse ball and phone touchpad now handle `lostpointercapture` as well as `pointercancel`. If Android takes the capture back mid-drag, all drag state resets, so the next tap works normally.
+- Existing Pointer Events, `setPointerCapture`, `touch-action:none`, and `getBoundingClientRect()` coordinate mapping were already in place and are unchanged.
+
+### The tablet always loads the current page (#28)
+- `/` and `/api/version` now send `Cache-Control: no-store, no-cache, must-revalidate` (plus `Pragma`/`Expires` on the page). This matters on plain-HTTP LAN addresses such as `http://172.20.10.3:5000`, where a service worker cannot register and therefore cannot rescue a stale cached page.
+
+### Screen mirroring no longer flickers from overlapping frames (#28)
+- Frame requests are chained: the next `/api/screen` request starts only after the previous response settles, with a 4-second safety timeout. A generation check drops stale frames after a view/monitor restart.
+- New **Settings → Picture quality** choices: **Smooth** (smaller frames/lower JPEG quality for weak Wi-Fi), **Balanced**, and **Sharp**.
+
+### You can watch input arrive on the PC (#28)
+- **Settings → Show taps & keys on the PC** is on by default. The first click/move/key/type from each device is logged at INFO (`Input from ... this device is reaching the PC`); later events are DEBUG. Typed content itself is never logged—only key names or character counts.
+
 ## 6.6 — 2026-12-25
 
 ### Fixed: tapping the tablet screen clicks again (#27)

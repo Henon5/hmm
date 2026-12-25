@@ -1301,3 +1301,119 @@ def test_mouse_ball_settings_are_writable_on_old_settings_files(client, monkeypa
 def test_mouse_ball_defaults_on(monkeypatch):
     assert pr.DEFAULT_SETTINGS["mouse_ball"] is True
     assert pr.DEFAULT_SETTINGS["ball_speed"] == "normal"
+
+
+# ================================================================ v6.7 #28 Android input, caching, flicker
+def test_lost_pointer_capture_cannot_stick_a_drag(client):
+    """Android yanking the pointer capture mid-drag used to leave the mirror stuck (#28)."""
+    body = client.get("/").data.decode("utf-8")
+    assert body.count("lostpointercapture") >= 3      # mirror, ball and touchpad
+    assert "function resetDrag()" in body
+    assert "function ballReset()" in body
+    assert "function padReset()" in body
+
+def test_keyboard_needs_no_text_box(client):
+    """An invisible focusable element — NOT an <input> — so no on-screen keyboard appears (#28)."""
+    body = client.get("/").data.decode("utf-8")
+    assert 'id="keyCatcher" tabindex="-1"' in body
+    i = body.index('id="keyCatcher"')
+    tag_start = body.rindex("<", 0, i)
+    tag_end = body.index(">", i)
+    assert body[tag_start:tag_end].startswith("<div"), "the key catcher must be a div, never an input"
+    assert "function focusKeys()" in body
+
+def test_keydown_is_captured_on_window(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "window.addEventListener('keydown',onHardwareKey,true)" in body
+    assert "document.addEventListener('keydown',onHardwareKey,true)" in body
+    # ...but during propagation both listeners see the same event, so it is handled once (#28).
+    assert "if(e._pcrHardwareKey)return;" in body
+
+def test_browser_does_not_steal_navigation_keys(client):
+    """Tab/Backspace/Space/arrows must go to the PC, not drive the tablet browser (#28)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "if(HW_KEYS[e.key]&&e.key!=='Escape')e.preventDefault();" in body
+
+def test_page_is_never_cached_by_the_browser(client):
+    """Over plain HTTP a service worker cannot register, so these headers are what stop
+    an Android tablet from keeping an old copy of the app (#28)."""
+    r = client.get("/")
+    cc = r.headers.get("Cache-Control", "")
+    assert "no-store" in cc and "no-cache" in cc and "must-revalidate" in cc
+    assert r.headers.get("Pragma") == "no-cache"
+    assert "no-store" in client.get("/api/version").headers.get("Cache-Control", "")
+
+def test_screen_frames_never_overlap(client):
+    """A fixed timer let frames pile up on slow Wi-Fi, which is what caused flicker (#28)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "scrBusy" in body and "if(scrBusy)return;" in body
+    assert "function restartScreenLoop()" in body
+    assert "scrGen" in body and "gen!==scrGen" in body
+    assert "setInterval(rScr" not in body, "frames must be chained, not fired on a fixed timer"
+
+def test_screen_quality_setting(client, monkeypatch):
+    monkeypatch.setattr(pr, "settings", {"pin": "x"})
+    monkeypatch.setattr(pr, "save_settings", lambda s: None)
+    h = {"X-Auth-Token": pr.issue_token()}
+    assert client.post("/api/setting", json={"key": "screen_quality", "value": "smooth"}, headers=h).status_code == 200
+    assert pr.settings["screen_quality"] == "smooth"
+    assert client.post("/api/setting", json={"key": "screen_quality", "value": "blurry"}, headers=h).status_code == 400
+    assert client.post("/api/setting", json={"key": "log_input", "value": False}, headers=h).status_code == 200
+
+def test_smooth_quality_actually_shrinks_the_frame(monkeypatch):
+    """Smooth mode must send fewer bytes so a weak Wi-Fi link stops flickering (#28)."""
+    import io as _io
+    class FakeSct:
+        monitors = [None, {"left": 0, "top": 0, "width": 1920, "height": 1080}]
+        def grab(self, m):
+            class Img:
+                size = (1920, 1080)
+                bgra = b"\x00" * (1920 * 1080 * 4)
+            return Img()
+    class FakeImage:
+        @staticmethod
+        def frombytes(*a, **k):
+            class P:
+                def __init__(self): self.size = (1920, 1080)
+                def thumbnail(self, s): self.size = s
+                def save(self, b, format=None, quality=None):
+                    b.write(b"x" * (self.size[0] // 10) * (quality or 50))
+            return P()
+    monkeypatch.setattr(pr, "HAS_SCREEN", True, raising=False)
+    monkeypatch.setattr(pr, "_get_sct", lambda: FakeSct(), raising=False)
+    monkeypatch.setattr(pr, "Image", FakeImage, raising=False)
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["resolution"] = "720p"
+    pr.settings["screen_quality"] = "balanced"
+    big = len(pr.cap_screen("720p", 1))
+    pr.settings["screen_quality"] = "smooth"
+    small = len(pr.cap_screen("720p", 1))
+    assert small < big
+
+def test_input_is_logged_so_you_can_see_it_arrive(client, monkeypatch, caplog):
+    """You must be able to see in the PC console that the tablet is really reaching the PC (#28)."""
+    class FakeMouse:
+        position = (5, 5)
+        def click(self, b, n=1): pass
+    monkeypatch.setattr(pr, "mouse", FakeMouse(), raising=False)
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr._input_seen.clear()
+    h = {"X-Auth-Token": pr.issue_token()}
+    with caplog.at_level("INFO"):
+        assert client.post("/api/click", json={"button": "left"}, headers=h).status_code == 200
+    assert any("Input from" in r.message for r in caplog.records), "the first click must be logged at INFO"
+    # a second one is still accepted and counted, just at DEBUG
+    assert client.post("/api/click", json={"button": "left"}, headers=h).status_code == 200
+    # keys are logged too — by key name / character count, never by typed content (#28)
+    monkeypatch.setattr(pr, "type_direct", lambda t: None, raising=False)
+    monkeypatch.setattr(pr, "instant_paste", lambda t: None, raising=False)
+    caplog.clear(); pr._input_seen.clear()
+    with caplog.at_level("INFO"):
+        assert client.post("/api/key", json={"key": "enter"}, headers=h).status_code == 200
+        assert client.post("/api/type", json={"text": "hello", "raw": True}, headers=h).status_code == 200
+    messages = " ".join(r.message for r in caplog.records)
+    assert "Input from" in messages
+
+def test_page_has_quality_controls(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "Picture quality" in body and "setQuality('smooth')" in body and "logInputChk" in body
