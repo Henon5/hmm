@@ -1,13 +1,15 @@
 @echo off
-title Phone Remote v5 Builder
+title Phone Remote v6 Builder
 color 0A
 cd /d "%~dp0"
 echo.
 echo ============================================
-echo  PHONE REMOTE v5.0 - ONE CLICK BUILDER
+echo  PHONE REMOTE v6.0 - ONE CLICK BUILDER
 echo  This takes 3-5 min. Do NOT close!
+echo  Log: build.log
 echo ============================================
 echo.
+>> build.log echo [%DATE% %TIME%] Build started
 
 set "PYEXE=python"
 set "PIPEXE=pip"
@@ -42,6 +44,7 @@ echo Python NOT found. Installing...
 powershell -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.4/python-3.12.4-amd64.exe' -OutFile '%TEMP%\pysetup.exe'"
 if not exist "%TEMP%\pysetup.exe" (
     echo DOWNLOAD FAILED. Check internet.
+    echo DOWNLOAD FAILED >> build.log
     pause & exit /b 1
 )
 echo Installing Python (2 min)...
@@ -51,30 +54,31 @@ set "PYEXE=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
 set "PIPEXE=%LOCALAPPDATA%\Programs\Python\Python312\Scripts\pip.exe"
 if not exist "%PYEXE%" (
     echo Python install failed. Install manually from python.org
+    echo Python install failed >> build.log
     pause & exit /b 1
 )
 
 :found_python
 echo Found: %PYEXE%
 "%PYEXE%" --version
+>> build.log echo Using %PYEXE%
 
 echo.
-echo [2/4] Installing packages...
-"%PIPEXE%" install flask pynput mss Pillow pyinstaller werkzeug pystray --quiet --disable-pip-version-check 2>nul
+echo [2/4] Installing packages (pinned)...
+if exist "%~dp0requirements.txt" (
+    "%PIPEXE%" install -r "%~dp0requirements.txt" --disable-pip-version-check >> build.log 2>&1
+) else (
+    "%PIPEXE%" install flask pynput mss Pillow pyinstaller werkzeug pystray pyperclip qrcode --disable-pip-version-check >> build.log 2>&1
+)
 if %errorlevel% neq 0 (
-    echo Retrying...
-    "%PIPEXE%" install flask pynput mss Pillow pyinstaller werkzeug pystray --disable-pip-version-check
+    echo pip install failed - see build.log
+    echo pip install failed >> build.log
+    pause & exit /b 1
 )
 echo Done!
 
 echo.
 echo [3/4] Building EXE (2-3 min)...
-"%PIPEXE%" show pyinstaller >nul 2>&1
-if %errorlevel% neq 0 (
-    echo PyInstaller not installed! Retrying...
-    "%PIPEXE%" install pyinstaller --disable-pip-version-check
-)
-
 "%PYEXE%" -m PyInstaller --onefile --noconsole --name PhoneRemote ^
     --hidden-import=mss ^
     --hidden-import=PIL ^
@@ -86,11 +90,13 @@ if %errorlevel% neq 0 (
     --hidden-import=werkzeug.serving ^
     --hidden-import=pystray ^
     --hidden-import=pystray._win32 ^
+    --hidden-import=pyperclip ^
+    --hidden-import=qrcode ^
     "%~dp0PhoneRemote.py" ^
     --distpath "%USERPROFILE%\Desktop" ^
     --workpath "%TEMP%\prbuild" ^
     --specpath "%TEMP%\prbuild" ^
-    --clean -y
+    --clean -y >> build.log 2>&1
 
 echo.
 echo [4/4] Cleanup...
@@ -106,14 +112,16 @@ if exist "%USERPROFILE%\Desktop\PhoneRemote.exe" (
     echo  Double-click it to start.
     echo  Delete this bat file if you want.
     echo ============================================
+    echo SUCCESS >> build.log
 ) else (
     echo ============================================
-    echo  BUILD FAILED
+    echo  BUILD FAILED - see build.log
     echo  Try these fixes:
     echo  1. Turn off antivirus temporarily
     echo  2. Run this bat as Administrator
-    echo  3. Check errors above
+    echo  3. Check build.log for errors
     echo ============================================
+    echo BUILD FAILED >> build.log
 )
 echo.
 pause
