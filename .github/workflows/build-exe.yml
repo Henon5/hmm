@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies (pinned)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt --disable-pip-version-check
+          pip install -r requirements-dev.txt --disable-pip-version-check
 
       - name: Read version
         id: ver
@@ -32,7 +32,24 @@ jobs:
         run: echo "version=$(tr -d ' \r\n' < VERSION)" >> "$GITHUB_OUTPUT"
 
       - name: Run tests
-        run: python -m pytest tests/ -q
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest tests/ -v --tb=short --color=no 2>&1 | tee pytest-out.txt || PYTEST_RC=1
+          if [ "${PYTEST_RC:-0}" != "0" ]; then
+            # Surface the tail of the failure as check annotations (visible in the PR UI).
+            echo "::error::pytest failed (rc=${PYTEST_RC})"
+            tail -n 9 pytest-out.txt | sed 's/[^[:print:]]//g' | sed 's/^/::error::/'
+            exit 1
+          fi
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-output
+          path: pytest-out.txt
+          retention-days: 7
 
       - name: Build EXE
         run: |
