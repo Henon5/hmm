@@ -1678,3 +1678,17 @@ def test_tray_window_shows_qr_codes_and_single_instance_guard():
     src = io.open(pr.__file__, encoding="utf-8").read()
     assert "Scan with tablet camera" in src and "PhotoImage" in src
     assert "is ALREADY running on port" in src and "profile=any" in src
+
+
+def test_startup_fatal_writes_visible_report(tmp_path, monkeypatch):
+    """In the no-console EXE a startup crash must leave a visible trace (#34)."""
+    monkeypatch.setattr(pr, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(pr, "_warn_user", lambda *a: None)
+    try:
+        raise RuntimeError("boom-test")
+    except RuntimeError as e:
+        pr._startup_fatal(e)
+    txt = (tmp_path / "PhoneRemote_startup_error.txt").read_text(encoding="utf-8")
+    assert "boom-test" in txt and "Traceback" in txt and pr.VERSION in txt
+    src = io.open(pr.__file__, encoding="utf-8").read()
+    assert "_warn_user(" in src and "PhoneRemote_startup_error.txt" in src

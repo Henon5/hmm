@@ -45,9 +45,10 @@ import hmac
 import re
 import urllib.request
 import py_compile
+import traceback
 from collections import defaultdict
 
-VERSION = "6.12"
+VERSION = "6.13"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -348,6 +349,38 @@ def running_version(port):
         return str(v) if v else None
     except Exception:
         return None
+
+def _warn_user(title, msg):
+    """Best-effort visible popup — the EXE build has no console, so print/log alone
+    looks like "nothing happened" (#34). Never raises."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes('-topmost', True)
+        except Exception:
+            pass
+        messagebox.showwarning(title, msg, parent=root)
+        root.destroy()
+    except Exception:
+        pass
+
+def _startup_fatal(exc):
+    """A startup crash must be VISIBLE in the no-console EXE build (#34): log it,
+    save PhoneRemote_startup_error.txt next to the exe, and pop it up."""
+    tb = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log.error("Phone Remote failed to start:\n%s", tb)
+    try:
+        with open(os.path.join(APP_DIR, "PhoneRemote_startup_error.txt"), "w", encoding="utf-8") as f:
+            f.write("Phone Remote v%s failed to start at %s\n\n%s\n" % (VERSION, datetime.datetime.now().isoformat(), tb))
+    except Exception:
+        pass
+    _warn_user("Phone Remote did not start",
+               "Phone Remote failed to start.\n\n"
+               "The error was saved to PhoneRemote_startup_error.txt next to the app. "
+               "Please keep that file / tell me what it says.\n\n" + str(exc)[:300])
 
 def _normalize_ip(ip):
     """Strip IPv4-mapped IPv6 prefix (::ffff:192.168.1.1 -> 192.168.1.1)."""
@@ -4415,6 +4448,7 @@ def main():
                % (already, args.port, VERSION))
         log.error(msg)
         print(msg)
+        _warn_user("Phone Remote is already running", msg)
         return
 
     threading.Thread(target=monitor_connection, daemon=True).start()
@@ -4522,4 +4556,12 @@ def main():
     root.mainloop()
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as _exc:   # never die silently in the no-console build (#34)
+        _startup_fatal(_exc)
+        if not getattr(sys, 'frozen', False):
+            raise
+        sys.exit(1)

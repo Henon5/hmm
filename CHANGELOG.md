@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.13 — 2026-12-25
+
+### Startup failures are now visible instead of silent (#34)
+- The EXE is built with no console, so "already running" and startup crashes used to look like *nothing happened* when double-clicking the exe. Now:
+  - the one-copy guard pops up a plain-language warning (which version is already running + the fix) before exiting;
+  - any other startup exception is logged, saved to **`PhoneRemote_startup_error.txt`** next to the exe, and shown in a popup.
+- First-run reminder unchanged: Windows SmartScreen may warn about the unsigned download — click **More info → Run anyway** once. If a launch still does nothing, check the tray icon (the app may already be running there) and that file.
+
+
 ## 6.12 — 2026-12-25
 
 ### Scan-to-connect QR, one-copy rule, Wi-Fi firewall clarity (#33)
