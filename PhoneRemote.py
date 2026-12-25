@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.2"
+VERSION = "6.3"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -544,7 +544,7 @@ def trust_device(name, ua='', device_type=None, mode=None):
         "name": clean_device_name(name) or device_label(ua),
         "created": now, "last_seen": now,
         "type": normalize_device_type(device_type) or detect_device_type(ua),
-        "mode": normalize_mode(mode),
+        "mode": normalize_mode(mode), "monitor": None,
     }]
     save_settings(settings)
     return raw
@@ -594,11 +594,12 @@ def public_trusted_devices():
     """Safe view for the UI: no hashes, ever."""
     return [{"id": d.get("id"), "name": d.get("name", "Device"),
              "created": d.get("created"), "last_seen": d.get("last_seen"),
-             "type": d.get("type") or "", "mode": d.get("mode") or "auto"}
+             "type": d.get("type") or "", "mode": d.get("mode") or "auto",
+             "monitor": d.get("monitor")}
             for d in _trusted_list()]
 
-def set_trusted_device_prefs(device_id, device_type=None, mode=None):
-    """Remember a device's type / view mode so it comes back in the same mode next time (#23)."""
+def set_trusted_device_prefs(device_id, device_type=None, mode=None, monitor=None):
+    """Remember a device's type / view mode / display so it comes back the same way (#23, #24)."""
     d = find_trusted_device(device_id)
     if not d:
         return False
@@ -611,6 +612,12 @@ def set_trusted_device_prefs(device_id, device_type=None, mode=None):
     if mode is not None:
         d["mode"] = normalize_mode(mode)
         changed = True
+    if monitor is not None:
+        try:
+            d["monitor"] = int(monitor)
+            changed = True
+        except (TypeError, ValueError):
+            pass
     if changed:
         save_settings(settings)
     return changed
@@ -634,6 +641,81 @@ def set_device_cookie(resp, raw_key):
     resp.set_cookie(DEVICE_COOKIE, raw_key, max_age=365 * 24 * 3600, httponly=True,
                     samesite='Lax', path='/')
     return resp
+
+# ---------------------------------------------------------------- displays / second screen (#24)
+def list_monitors():
+    """
+    Every display attached to the PC, with its real position in the Windows desktop.
+    Index 1 is the primary; higher indexes are additional screens (including a virtual
+    one added by a display driver). The tablet can BE any of them (#24).
+    """
+    out = []
+    if HAS_SCREEN:
+        try:
+            with mss.mss() as sct:
+                for i, m in enumerate(sct.monitors):
+                    if i == 0:
+                        continue  # index 0 is the union of all displays, not a real one
+                    out.append({"index": i, "left": int(m.get("left", 0)), "top": int(m.get("top", 0)),
+                                "width": int(m.get("width", 0)), "height": int(m.get("height", 0)),
+                                "primary": i == 1, "name": "Display %d" % i})
+        except Exception:
+            log.exception("list_monitors failed")
+    if not out:
+        out = [{"index": 1, "left": 0, "top": 0, "width": SRES[0], "height": SRES[1],
+                "primary": True, "name": "Display 1"}]
+    return out
+
+def get_monitor(index):
+    """Geometry of one display; falls back to the primary display."""
+    mons = list_monitors()
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        index = 1
+    for m in mons:
+        if m["index"] == index:
+            return m
+    return mons[0]
+
+def desktop_bounds():
+    """The rectangle covering ALL displays — so the mouse can travel between them (#24)."""
+    mons = list_monitors()
+    left = min(m["left"] for m in mons)
+    top = min(m["top"] for m in mons)
+    right = max(m["left"] + m["width"] for m in mons)
+    bottom = max(m["top"] + m["height"] for m in mons)
+    return {"left": left, "top": top, "width": right - left, "height": bottom - top}
+
+def map_pct_to_monitor(x_pct, y_pct, mon):
+    """
+    Turn a tap on the tablet's picture into an ABSOLUTE point inside the display it is
+    showing — so tapping the tablet really puts the mouse on that screen (#24).
+    Pure function — unit tested.
+    """
+    x_pct = max(0.0, min(100.0, float(x_pct)))
+    y_pct = max(0.0, min(100.0, float(y_pct)))
+    x = mon["left"] + int(round(x_pct / 100.0 * mon["width"]))
+    y = mon["top"] + int(round(y_pct / 100.0 * mon["height"]))
+    x = max(mon["left"], min(x, mon["left"] + mon["width"] - 1))
+    y = max(mon["top"], min(y, mon["top"] + mon["height"] - 1))
+    return x, y
+
+def screen_frame(res=None, monitor=None):
+    """One mirrored frame plus the geometry of the display it came from (#24)."""
+    mon = get_monitor(monitor if monitor is not None else settings.get("monitor", 1))
+    return {"img": cap_screen(res, mon["index"]), "monitor": mon,
+            "monitors": list_monitors(), "res": res if res in RES_MAP else settings.get("resolution", "480p")}
+
+def type_direct(text):
+    """
+    Type text as real keystrokes — exactly like a keyboard attached to the PC (#24).
+    Used by tablet mode so writing is direct: no text box, no Send button, and the
+    user's clipboard is never touched.
+    """
+    if not text:
+        return
+    kb.type(text)
 
 # ---------------------------------------------------------------- device types & modes (#23)
 VALID_DEVICE_TYPES = ("phone", "tablet", "desktop")
@@ -1157,12 +1239,38 @@ label{font-size:11px;color:#777}
 /* ---- view modes (#23): phone = full remote, tablet = screen + keyboard ---- */
 .phoneOnly{}
 body.mode-tablet .phoneOnly{display:none!important}
-body.mode-tablet #ctrl{padding:10px 14px 30px;max-width:1100px;margin:0 auto}
-body.mode-tablet #mir{border-bottom-width:1px}
-body.mode-tablet #sImg{max-height:62vh;margin:0 auto}
+/* TABLET MODE = JUST A SCREEN (#24). No button rows, no boxes, no Send button:
+   the tablet behaves like a monitor with a real keyboard attached. */
+body.mode-tablet{overflow:hidden;background:#000}
+body.mode-tablet #ctrl{padding:0;max-width:none;margin:0}
+body.mode-tablet #mir{border-bottom:none;min-height:100vh;height:100vh;background:#000}
+body.mode-tablet #sImg{width:100%;height:100vh;object-fit:contain;max-height:none}
 body.mode-tablet .tabs .hideInTablet{display:none}
-body.mode-tablet #t{height:90px;font-size:16px}
 body.mode-tablet #tabletPane{display:block}
+body.mode-tablet .sec,body.mode-tablet .row,body.mode-tablet #installBox,
+body.mode-tablet label,body.mode-tablet #st{display:none!important}
+body.mode-tablet .tabs{display:none!important}
+body.mode-tablet .tabPage{display:none!important}
+body.mode-tablet.settings-open .tabPage{display:block!important}
+body.mode-tablet.settings-open #ctrl{position:fixed;inset:0;background:#000e;z-index:5;
+  overflow-y:auto;padding:14px;display:block!important}
+body.mode-tablet.settings-open .sec{display:block!important}
+body.mode-tablet.settings-open .row{display:flex!important}
+body.mode-tablet.settings-open label{display:block!important}
+body.mode-tablet.settings-open .tabs{display:flex!important}
+body.mode-tablet.settings-open #tabletHint,body.mode-tablet.settings-open #tabletGear{display:none}
+#setClose{display:none}
+body.mode-tablet.settings-open #setClose{display:block!important}
+body.mode-tablet .keepInTablet{display:flex!important}
+/* the tablet is already full-screen: drop the mirror's own overlay buttons/labels (#24) */
+body.mode-tablet #mFull,body.mode-tablet #mLbl,body.mode-tablet #mTap,
+body.mode-tablet #mFps,body.mode-tablet #tapRipple{display:none!important}
+#tabletHint{position:fixed;left:8px;bottom:8px;background:#000a;color:#0f8;font-size:11px;
+  padding:4px 8px;border-radius:6px;z-index:3;pointer-events:none;opacity:.75}
+#tabletGear{position:fixed;right:8px;bottom:8px;background:#000a;color:#888;border:1px solid #222;
+  border-radius:8px;font-size:13px;padding:8px 10px;z-index:3;min-height:40px;min-width:40px}
+#directDot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#555;margin-right:5px}
+#directDot.on{background:#00ff88}
 #tabletPane{display:none}
 #kbdBar{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 #kbdBar .b{flex:1;min-width:64px}
@@ -1206,43 +1314,11 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 </div><div class="splitRight">
 <div id="ctrl">
 
-<!-- TABLET MODE PANE (#23): screen + keyboard only, none of the phone button grids -->
+<!-- TABLET MODE (#24): the tablet IS a screen. No text box, no Send button, no key rows.
+     Type on its keyboard and it goes straight to the PC, exactly like a real computer. -->
 <div id="tabletPane">
-<div class="sec" style="margin-top:0"><h3>⌨️ Keyboard</h3></div>
-<div id="hwBar">
-<span id="hwDot"></span><b id="hwState">Physical keyboard: off</b> — turn it on to type on the PC with your tablet's keyboard.
-<div class="row" style="margin-top:8px">
-<button class="b g" id="hwBtn" onclick="toggleHwKb()">⌨️ Use this keyboard</button>
-<button class="b gr" onclick="sendCtrlAltDel()" aria-label="Task Manager">Task Mgr</button>
-</div>
-<div class="row" style="margin-top:6px">
-<button class="b gr" onclick="openSettingsTab()">⚙️ Settings</button>
-<button class="b gr" onclick="switchToPhoneView()">📱 Switch to phone view</button>
-</div>
-</div>
-<textarea id="t2" placeholder="…or type here and press Send" aria-label="Text to send to PC"></textarea>
-<div class="row">
-<button class="b g" style="flex:2" onclick="sendT2()" aria-label="Send text">SEND TO PC ➤</button>
-<button class="b wh" style="flex:0.6" onclick="sendEnter()" aria-label="Enter">⏎</button>
-<button class="b gr" onclick="document.getElementById('t2').value=''" aria-label="Clear">✕</button>
-</div>
-<div id="kbdBar">
-<button class="b gr" onclick="ky('esc')">Esc</button>
-<button class="b gr" onclick="ky('tab')">Tab</button>
-<button class="b gr" onclick="cb('ctrl_c')">Copy</button>
-<button class="b gr" onclick="cb('ctrl_v')">Paste</button>
-<button class="b gr" onclick="cb('alt_tab')">Alt+Tab</button>
-<button class="b bl" onclick="cb('win_d')">Desktop</button>
-<button class="b bl" onclick="cb('win_l')">Lock</button>
-</div>
-<div class="row" style="margin-top:6px">
-<button class="b gr" onclick="ky('left')" aria-label="Left">◀</button>
-<button class="b gr" onclick="ky('up')" aria-label="Up">▲</button>
-<button class="b gr" onclick="ky('down')" aria-label="Down">▼</button>
-<button class="b gr" onclick="ky('right')" aria-label="Right">▶</button>
-<button class="b o" onclick="padClick('left')" aria-label="Left click">Click</button>
-<button class="b pk" onclick="padClick('right')" aria-label="Right click">R-Click</button>
-</div>
+<div id="tabletHint"><span id="directDot"></span><span id="tabletHintTxt">⌨️ type — it goes straight to the PC</span></div>
+<button id="tabletGear" onclick="openSettingsTab()" aria-label="Settings">⚙</button>
 </div>
 
 <div class="tabs" role="tablist">
@@ -1376,6 +1452,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 
 <!-- SETTINGS TAB -->
 <div id="tab-set" class="tabPage">
+<button id="setClose" class="b gr" style="width:100%;margin-bottom:10px" onclick="closeSettingsOverlay()">✕ Back to the screen</button>
 <h3 style="color:#007aff;margin-top:0">⚙️ Settings</h3>
 <div id="setRows"></div>
 <div class="sec"><h3>📺 Screen Resolution</h3>
@@ -1409,6 +1486,18 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <p style="font-size:11px;color:#666;margin-top:4px" id="localResInfo">Uses the PC default.</p>
 <p style="font-size:11px;color:#555;margin-top:2px">Each device picks its own — a tablet can watch 1080p while a phone watches 480p, at the same time.</p>
 </div>
+</div>
+<div class="sec"><h3>🖥️ This tablet IS a PC display</h3>
+<p style="font-size:11px;color:#888;margin:0 0 6px">Pick which of the PC's screens this device shows. Tapping the screen puts the mouse on <i>that</i> display, so you can drag your mouse onto the tablet and work there.</p>
+<div id="monList" class="modeBtns"></div>
+<p style="font-size:11px;color:#666;margin-top:6px" id="monInfo"></p>
+<details style="margin-top:6px"><summary style="font-size:11px;color:#666;min-height:32px">Only one display? Add a new screen for the tablet</summary>
+<p style="font-size:11px;color:#888">Windows needs an extra display before the tablet can be <i>extra</i> space (instead of showing the same screen again):</p>
+<p style="font-size:11px;color:#888">1. Install a virtual display driver on the PC — e.g. the free <b>Parsec VDD</b>, or <b>spacedesk</b> — then press “Rescan displays”.</p>
+<p style="font-size:11px;color:#888">2. Or plug in a second monitor / use a HDMI dummy plug.</p>
+<p style="font-size:11px;color:#888">The new screen appears here as “Display 2”; pick it and the tablet becomes that screen.</p>
+<button class="b gr" style="width:100%;margin-top:6px" onclick="loadMonitors()">🔄 Rescan displays</button>
+</details>
 </div>
 <div class="sec"><h3>🟢 Connected right now</h3>
 <div id="devList2"></div>
@@ -1460,6 +1549,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 
 <script>
 let ok=false,ls='',lt=null,scrT=null,deferredPrompt=null,fc=0,ft=Date.now(),isFull=false,fsT=null;
+let mirrorMon=null;   // geometry of the PC display currently on screen (#24)
 let deviceKey=localStorage.getItem('pcr_device_key')||'';
 let deviceId=localStorage.getItem('pcr_device_id')||'';
 let deviceName=localStorage.getItem('pcr_device_name')||'';
@@ -1468,7 +1558,7 @@ let deviceKind=localStorage.getItem('pcr_device_kind')||'';        // phone | ta
 let viewMode=localStorage.getItem('pcr_view_mode')||'auto';        // auto | phone | tablet
 let viewKind='phone';                                              // the UI actually applied
 let localRes=localStorage.getItem('pcr_res')||'';                 // this device's own mirror quality
-let hwKb=localStorage.getItem('pcr_hwkb')==='1';                  // capture the physical keyboard?
+let localMon=parseInt(localStorage.getItem('pcr_monitor')||'1',10)||1; // which PC display this device IS (#24)
 // Session token survives browser restarts when this device is trusted (#21).
 let authToken=(localStorage.getItem('pcr_token')||sessionStorage.getItem('pcr_token')||'');
 function saveAuth(tok){
@@ -1545,26 +1635,30 @@ function applyView(){
     viewKind=effectiveView();
     document.body.classList.toggle('mode-tablet',viewKind==='tablet');
     document.body.classList.toggle('mode-phone',viewKind!=='tablet');
+    if(viewKind!=='tablet')document.body.classList.remove('settings-open');
     const v=document.getElementById('viewInfo');
-    if(v)v.innerText=(deviceKind||'?')+' · '+viewKind+' view'+(hwKb&&viewKind==='tablet'?' · keyboard captured':'');
-    const b=document.getElementById('hwBtn');
-    if(b){b.innerText=hwKb?'⌨️ Stop using this keyboard':'⌨️ Use this keyboard';b.className='b '+(hwKb?'pk':'g')}
-    const dot=document.getElementById('hwDot');if(dot)dot.className=hwKb?'on':'';
-    const hs=document.getElementById('hwState');
-    if(hs)hs.innerText='Physical keyboard: '+(hwKb?'ON — keys go to the PC':'off');
+    if(v)v.innerText=(deviceKind||'?')+' · '+viewKind+' view'+(viewKind==='tablet'?' · display '+localMon:'');
     document.querySelectorAll('.modeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===viewMode));
-    // In tablet mode the Keyboard/Touchpad tabs are hidden — never leave the user on one (#23).
-    const cur=document.querySelector('.tab.active');
-    if(viewKind==='tablet'&&cur&&cur.classList.contains('hideInTablet'))openSettingsTab();
+    updateTabletHint();
     if(viewKind!=='tablet'){
         const kbTab=document.querySelector('.tab.hideInTablet');
         if(kbTab&&document.querySelectorAll('.tabPage.active').length===0)switchTab('kb',kbTab);
     }
 }
+function updateTabletHint(){
+    const dot=document.getElementById('directDot'), txt=document.getElementById('tabletHintTxt');
+    if(!dot||!txt)return;
+    dot.className=(viewKind==='tablet'&&ok)?'on':'';
+    txt.innerText='\u2328\ufe0f type — it goes straight to the PC \u00b7 display '+localMon;
+}
 function openSettingsTab(){
     const b=document.querySelectorAll('.tab')[3];
+    if(viewKind==='tablet'){
+        document.body.classList.add('settings-open');   // overlay, so the screen stays clean (#24)
+    }
     if(b)switchTab('set',b);
 }
+function closeSettingsOverlay(){document.body.classList.remove('settings-open')}
 function switchToPhoneView(){setMode('phone');const kbTab=document.querySelector('.tab.hideInTablet');if(kbTab)switchTab('kb',kbTab)}
 function setMode(m){
     viewMode=m;localStorage.setItem('pcr_view_mode',m);
@@ -1573,10 +1667,7 @@ function setMode(m){
         document.getElementById('st').innerText='View: '+(d.view||m);
     }).catch(()=>{});
 }
-function toggleHwKb(){
-    hwKb=!hwKb;localStorage.setItem('pcr_hwkb',hwKb?'1':'0');applyView();
-    document.getElementById('st').innerText=hwKb?'Keyboard captured — type away':'Keyboard released';
-}
+
 function goMain(){
     ok=true;document.getElementById('pinS').style.display='none';document.getElementById('main').style.display='block';
     if(!deviceKind){deviceKind=detectDevice();localStorage.setItem('pcr_device_kind',deviceKind)}
@@ -1658,6 +1749,7 @@ function loadSettings(){
         renderDevices(d.trusted_devices||[],d.current_device,d.trusted_here);
         checkUpdate(false);
         loadConnected();
+        loadMonitors();
         applyView();
         const lr=document.getElementById('localResInfo');
         if(lr)lr.innerText=localRes?('This device: '+localRes):'Uses the PC default ('+(d.resolution||'480p')+').';
@@ -1750,6 +1842,28 @@ function downloadExe(){
         if(d.replaced)setTimeout(()=>location.reload(),8000);
     }).catch(()=>{st.innerText='Download failed'});
 }
+// --- which PC display this device IS (#24) ---
+function loadMonitors(){
+    G('/api/monitors').then(r=>r.json()).then(d=>{
+        const c=document.getElementById('monList'), info=document.getElementById('monInfo');
+        if(!c)return;
+        const mons=d.monitors||[];
+        if(!mons.length){c.innerHTML='';if(info)info.innerText='No displays found.';return}
+        if(!mons.some(m=>m.index===localMon))localMon=mons[0].index;
+        c.innerHTML=mons.map(m=>`<button class="b ${m.index===localMon?'g':'gr'}" onclick="setMonitor(${m.index})">${esc(m.name)}${m.primary?' ★':''}</button>`).join('');
+        const m=mons.find(x=>x.index===localMon)||mons[0];
+        if(info)info.innerText=`Showing ${m.name} (${m.width}×${m.height})`+
+            (mons.length<2?' — only one display on the PC right now.':'') ;
+        updateTabletHint();
+    }).catch(()=>{});
+}
+function setMonitor(i){
+    localMon=parseInt(i,10)||1;localStorage.setItem('pcr_monitor',String(localMon));
+    loadMonitors();updateTabletHint();
+    P('/api/device',{device_type:deviceKind,mode:viewMode,monitor:localMon}).then(r=>r.json()).then(()=>{
+        document.getElementById('st').innerText='This device is Display '+localMon;
+    }).catch(()=>{});
+}
 function setLocalRes(r){
     localRes=r;localStorage.setItem('pcr_res',r);
     const i=document.getElementById('localResInfo');
@@ -1780,11 +1894,10 @@ function applyUpdate(){
 }
 
 function screenUrl(){
-    let u='/api/screen';
     const q=[];
     if(localRes)q.push('res='+encodeURIComponent(localRes));
-    if(q.length)u+='?'+q.join('&');
-    return u;
+    if(viewKind==='tablet')q.push('monitor='+localMon);   // the tablet shows THAT display (#24)
+    return '/api/screen'+(q.length?'?'+q.join('&'):'');
 }
 // --- Physical keyboard capture (tablet mode) (#23) ---
 // Printable characters are batched into one /api/type call; special keys go through /api/key
@@ -1800,13 +1913,18 @@ let hwBuf='',hwT=null;
 function hwFlush(){
     if(!hwBuf)return;
     const text=hwBuf;hwBuf='';
-    P('/api/type',{text:text}).then(()=>{document.getElementById('st').innerText='⌨️ '+text.slice(-12)}).catch(()=>{});
+    // raw:true -> typed as real keystrokes on the PC. No box, no Send button (#24).
+    P('/api/type',{text:text,raw:true}).then(()=>{
+        const t=document.getElementById('tabletHintTxt');
+        if(t)t.innerText='\u2328\ufe0f '+text.slice(-24);
+    }).catch(()=>{});
 }
-function hwSendChar(ch){hwBuf+=ch;clearTimeout(hwT);hwT=setTimeout(hwFlush,120)}
+function hwSendChar(ch){hwBuf+=ch;clearTimeout(hwT);hwT=setTimeout(hwFlush,60)}
 function hwActive(){
-    if(!ok||viewKind!=='tablet'||!hwKb)return false;
+    // Tablet mode IS a keyboard attached to the PC — always direct, nothing to switch on (#24).
+    if(!ok||viewKind!=='tablet')return false;
+    if(document.body.classList.contains('settings-open'))return false;
     const a=document.activeElement;
-    // never steal keys while the user is typing into one of our own text boxes
     if(a&&(a.tagName==='TEXTAREA'||a.tagName==='INPUT'))return false;
     return true;
 }
@@ -1849,6 +1967,7 @@ function rScr(){
             document.getElementById('sImg').style.display='block';
             document.getElementById('noS').style.display='none';
             if(isFull)document.getElementById('fsImg').src=src;
+            if(d.monitor)mirrorMon=d.monitor;
             fc++;const now=Date.now();
             if(now-ft>3000){document.getElementById('mFps').innerText=(fc/((now-ft)/1000)).toFixed(1)+' fps';fc=0;ft=now}
         }else{document.getElementById('sImg').style.display='none';document.getElementById('noS').style.display='block'}
@@ -1887,10 +2006,13 @@ function bindMirror(imgEl, isFs){
         const dx=e.clientX-lastX, dy=e.clientY-lastY;
         if(Math.abs(e.clientX-downX)+Math.abs(e.clientY-downY)>10)moved=true;
         if(moved){
-            // Drag = move cursor (relative).
+            // Drag = move the real mouse (relative). In tablet mode it is scaled to the
+            // display on screen and can travel across the whole desktop (#24).
             const r=imgEl.getBoundingClientRect();
             const relX=dx/r.width*100, relY=dy/r.height*100;
-            P('/api/move',{dx:parseFloat(relX.toFixed(2)),dy:parseFloat(relY.toFixed(2))});
+            const body={dx:parseFloat(relX.toFixed(2)),dy:parseFloat(relY.toFixed(2))};
+            if(viewKind==='tablet')body.monitor=localMon;
+            P('/api/move',body);
         }
         lastX=e.clientX;lastY=e.clientY;
     });
@@ -1899,7 +2021,9 @@ function bindMirror(imgEl, isFs){
         const dt=Date.now()-downT;
         if(!moved&&dt<500){
             const c=imgTapCoords(imgEl,e.clientX,e.clientY);
-            P('/api/click',{x:c.x,y:c.y,button:'left'});
+            const body={x:c.x,y:c.y,button:'left'};
+            if(viewKind==='tablet')body.monitor=localMon;   // land on the tablet's own display (#24)
+            P('/api/click',body);
             if(!isFs)showRipple(imgEl,e.clientX,e.clientY);
             document.getElementById('st').innerText='👆 Clicked';
         }
@@ -1907,12 +2031,16 @@ function bindMirror(imgEl, isFs){
     });
     imgEl.addEventListener('dblclick',e=>{
         const c=imgTapCoords(imgEl,e.clientX,e.clientY);
-        P('/api/click',{x:c.x,y:c.y,button:'double'});
+        const body={x:c.x,y:c.y,button:'double'};
+        if(viewKind==='tablet')body.monitor=localMon;
+        P('/api/click',body);
     });
     imgEl.addEventListener('contextmenu',e=>{
         e.preventDefault();
         const c=imgTapCoords(imgEl,e.clientX,e.clientY);
-        P('/api/click',{x:c.x,y:c.y,button:'right'});
+        const body={x:c.x,y:c.y,button:'right'};
+        if(viewKind==='tablet')body.monitor=localMon;
+        P('/api/click',body);
         document.getElementById('st').innerText='👆 Right-clicked';
     });
     // Pinch-zoom (fullscreen): two-pointer distance -> scroll/zoom hint via move.
@@ -2123,24 +2251,35 @@ def api_device():
         dev = find_trusted_device(sess.get("device_id"))
     ua = request.headers.get('User-Agent', '')
     dtype_in, mode_in = d.get("device_type"), d.get("mode")
+    mon_in = d.get("monitor")
     if request.method == "POST":
         dtype = normalize_device_type(dtype_in) or (dev.get("type") if dev else "") or detect_device_type(ua)
         mode = normalize_mode(mode_in)
+        monitor = None
+        if mon_in is not None:
+            try:
+                monitor = get_monitor(mon_in)["index"]
+            except Exception:
+                monitor = None
         if dev:
-            set_trusted_device_prefs(dev.get("id"), dtype, mode)
+            set_trusted_device_prefs(dev.get("id"), dtype, mode, monitor)
         # remember it on the session too, so the connected-devices list stays right
         sess["device_id"] = (dev or {}).get("id") or sess.get("device_id")
         sess["name"] = (dev or {}).get("name") or d.get("device_name") or sess.get("name")
         sess["type"], sess["mode"] = dtype, mode
+        if monitor is not None:
+            sess["monitor"] = monitor
         touch_device(ip, sess.get("device_id") or ("s:" + get_auth_token()[:8]),
                      sess.get("name"), dtype, mode)
         log.info("Device prefs: %s (%s) -> %s view", (dev or {}).get("name") or ip, dtype, effective_mode(mode, dtype))
         return jsonify(ok=True, device_type=dtype, mode=mode, view=effective_mode(mode, dtype),
-                       device_id=(dev or {}).get("id"), name=(dev or {}).get("name"))
+                       device_id=(dev or {}).get("id"), name=(dev or {}).get("name"),
+                       monitor=monitor if monitor is not None else (dev or {}).get("monitor"))
     dtype = normalize_device_type(request.args.get("device_type")) or (dev.get("type") if dev else "") or detect_device_type(ua)
     mode = (dev.get("mode") if dev else None) or normalize_mode(request.args.get("mode"))
     return jsonify(ok=True, device_type=dtype, mode=mode, view=effective_mode(mode, dtype),
                    device_id=(dev or {}).get("id"), name=(dev or {}).get("name"),
+                   monitor=(dev or {}).get("monitor"), monitors=list_monitors(),
                    resolutions=list(RES_MAP.keys()))
 
 @app.route("/api/history")
@@ -2214,10 +2353,23 @@ def api_setting():
 @app.route("/api/type", methods=["POST"])
 @require_auth
 def api_type():
-    t = get_json_safe().get("text", "")
+    """
+    raw=true -> typed as real keystrokes (tablet mode: writing is direct, #24).
+    otherwise -> pasted in one go (fast for long text from the phone).
+    """
+    d = get_json_safe()
+    t = d.get("text", "")
     if t:
-        instant_paste(t)
-        save_history(t, "typed")
+        if d.get("raw"):
+            try:
+                type_direct(t)
+            except Exception:
+                log.exception("type_direct failed; falling back to paste")
+                instant_paste(t)
+        else:
+            instant_paste(t)
+        if not d.get("raw"):
+            save_history(t, "typed")
     return jsonify(ok=True)
 
 @app.route("/api/key", methods=["POST"])
@@ -2300,10 +2452,15 @@ def api_click():
     try:
         btn = d.get("button", "left")
         if "x" in d and "y" in d:
-            x = int(SRES[0] * float(d.get("x", 0)) / 100)
-            y = int(SRES[1] * float(d.get("y", 0)) / 100)
-            x = max(0, min(x, SRES[0] - 1))
-            y = max(0, min(y, SRES[1] - 1))
+            if d.get("monitor") is not None:
+                # Tablet mode: the tap is a point on THAT display, wherever it sits on the
+                # Windows desktop — so the mouse genuinely moves onto the tablet's screen (#24).
+                x, y = map_pct_to_monitor(d.get("x", 0), d.get("y", 0), get_monitor(d.get("monitor")))
+            else:
+                x = int(SRES[0] * float(d.get("x", 0)) / 100)
+                y = int(SRES[1] * float(d.get("y", 0)) / 100)
+                x = max(0, min(x, SRES[0] - 1))
+                y = max(0, min(y, SRES[1] - 1))
             mouse.position = (x, y)
             time.sleep(0.02)
         if btn == "right":
@@ -2323,10 +2480,16 @@ def api_move():
     d = get_json_safe()
     try:
         cx, cy = mouse.position
-        dx = float(d.get("dx", 0)) / 100 * SRES[0]
-        dy = float(d.get("dy", 0)) / 100 * SRES[1]
-        nx = max(0, min(int(cx + dx), SRES[0] - 1))
-        ny = max(0, min(int(cy + dy), SRES[1] - 1))
+        if d.get("monitor") is not None:
+            mon = get_monitor(d.get("monitor"))
+            area = desktop_bounds()
+        else:
+            mon = {"width": SRES[0], "height": SRES[1]}
+            area = {"left": 0, "top": 0, "width": SRES[0], "height": SRES[1]}
+        dx = float(d.get("dx", 0)) / 100 * mon["width"]
+        dy = float(d.get("dy", 0)) / 100 * mon["height"]
+        nx = max(area["left"], min(int(cx + dx), area["left"] + area["width"] - 1))
+        ny = max(area["top"], min(int(cy + dy), area["top"] + area["height"] - 1))
         mouse.position = (nx, ny)
     except Exception:
         log.exception("api_move failed")
@@ -2356,7 +2519,14 @@ def api_screen():
             mon = int(mon)
         except (TypeError, ValueError):
             mon = None
-    return jsonify(img=cap_screen(res, mon))
+    return jsonify(**screen_frame(res, mon))
+
+@app.route("/api/monitors")
+@require_auth
+def api_monitors():
+    """The PC's displays — the tablet picks which one it IS (#24)."""
+    return jsonify(ok=True, monitors=list_monitors(),
+                   current=settings.get("monitor", 1), resolutions=list(RES_MAP.keys()))
 
 @app.route("/api/update", methods=["POST"])
 @require_auth

@@ -1,5 +1,19 @@
 # Changelog
 
+## 6.3 — 2026-12-25
+
+### Tablet mode is now literally just a screen (#24)
+- **Every button is gone from tablet view.** No text box, no *SEND TO PC*, no key rows, no arrow pad, no click buttons, no Task Manager button. The mirror fills the whole tablet display like a real monitor.
+- **Writing is direct — no box to click.** Whatever you type on the tablet's keyboard is typed on the PC, immediately, wherever the PC's cursor and focus are. There is nothing to focus and nothing to press Send on: the tablet behaves like a computer. Keystrokes are injected as real key events (`raw: true` -> `kb.type`), so your clipboard is never touched (the phone's Send box still pastes in one go for speed).
+- The small bottom-left hint is the only thing on screen besides the picture; a single gear in the corner opens Settings as an overlay, keeping the screen clean.
+
+### The tablet can be another display for the PC (#24)
+- **Multi-monitor support.** New `/api/monitors` enumerates the PC's displays with their real position in the Windows desktop, and Settings -> *This tablet IS a PC display* lets you choose which one the tablet shows.
+- **The mouse genuinely travels onto the tablet's screen.** Tapping the tablet now maps to an absolute point *inside that display's region of the desktop* (`map_pct_to_monitor`), and drags are clamped to the whole desktop instead of one screen, so you can move the mouse from the PC's monitor onto the tablet and work there.
+- `/api/screen` returns the mirrored display's geometry, so taps are letterbox-correct on any screen shape.
+- A trusted device remembers which display it is.
+- In-app guidance (Settings -> *Only one display? Add a new screen for the tablet*) explains how to give Windows an extra display (a free virtual display driver such as Parsec VDD or spacedesk, a second monitor, or an HDMI dummy plug), plus a *Rescan displays* button.
+
 ## 6.2 — 2026-12-25
 
 ### Tablet mode + device detection (#23)
