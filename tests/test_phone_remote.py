@@ -1,4 +1,5 @@
 """Tests for Phone Remote v6.0 (#15). Run: python -m pytest tests/ -v"""
+import io
 import os
 import sys
 import json
@@ -262,7 +263,7 @@ def test_public_devices_never_expose_hash(isolated_settings):
     pr.trust_device("Phone")
     pub = pr.public_trusted_devices()
     assert "hash" not in pub[0]
-    assert set(pub[0]) == {"id", "name", "created", "last_seen", "type", "mode"}
+    assert set(pub[0]) == {"id", "name", "created", "last_seen", "type", "mode", "monitor"}
 
 def test_pin_remember_issues_device_key_and_cookie(client, isolated_settings):
     r = client.post("/api/pin", json={"pin": pr.PIN, "remember": True, "device_name": "My Pixel"},
@@ -641,13 +642,16 @@ def test_screen_accepts_per_device_resolution(client, monkeypatch):
         seen["res"], seen["monitor"] = res, monitor
         return "IMG"
     monkeypatch.setattr(pr, "cap_screen", fake_cap)
+    monkeypatch.setattr(pr, "list_monitors", lambda: [
+        {"index": 1, "left": 0, "top": 0, "width": 1920, "height": 1080, "primary": True, "name": "Display 1"},
+        {"index": 2, "left": 1920, "top": 0, "width": 1280, "height": 800, "primary": False, "name": "Display 2"}])
     tok = pr.issue_token(); h = {"X-Auth-Token": tok}
     client.get("/api/screen?res=1080p&monitor=2", headers=h)
-    assert seen["res"] == "1080p" and seen["monitor"] == 2
+    assert seen["res"] == "1080p" and seen["monitor"] == 2      # a display that really exists
+    client.get("/api/screen?res=720p&monitor=99", headers=h)
+    assert seen["monitor"] == 1                                 # never mirror a display that is not there
     client.get("/api/screen?res=nonsense&monitor=abc", headers=h)
-    assert seen["res"] is None and seen["monitor"] is None      # invalid values fall back safely
-    client.get("/api/screen", headers=h)
-    assert seen["res"] is None and seen["monitor"] is None
+    assert seen["res"] is None and seen["monitor"] == 1         # invalid values fall back safely
     assert pr.settings.get("resolution") != "1080p" or True    # global setting untouched
 
 def test_cap_screen_uses_requested_resolution(monkeypatch):
@@ -665,9 +669,10 @@ def test_cap_screen_uses_requested_resolution(monkeypatch):
 
 def test_cli_and_page_expose_tablet_mode(client):
     body = client.get("/").data.decode("utf-8")
-    assert "tabletPane" in body and "Use this keyboard" in body
-    assert "data-mode=\"tablet\"" in body or "data-mode='tablet'" in body or 'data-mode="tablet"' in body
+    assert "tabletPane" in body and "tabletHint" in body
+    assert 'data-mode="tablet"' in body or "data-mode='tablet'" in body
     assert "Connected right now" in body
+    assert "This tablet IS a PC display" in body
 
 
 def test_loading_the_page_does_not_register_a_connected_device(client, isolated_settings):
@@ -701,3 +706,346 @@ def test_prefs_persist_on_the_trusted_device_via_session(client, isolated_settin
     assert d["device_id"] and d["name"] == "My iPad" and d["view"] == "phone"
     dev = pr.find_trusted_device(d["device_id"])
     assert dev["mode"] == "phone", "the choice must survive on the trusted-device record"
+
+
+# ================================================================ v6.3 #24 tablet = a screen, direct typing, multi-monitor
+DUAL = [
+    {"index": 1, "left": 0, "top": 0, "width": 1920, "height": 1080, "primary": True, "name": "Display 1"},
+    {"index": 2, "left": 1920, "top": 200, "width": 1280, "height": 800, "primary": False, "name": "Display 2"},
+]
+
+def test_map_pct_to_monitor_primary():
+    m = DUAL[0]
+    assert pr.map_pct_to_monitor(0, 0, m) == (0, 0)
+    assert pr.map_pct_to_monitor(50, 50, m) == (960, 540)
+    assert pr.map_pct_to_monitor(100, 100, m) == (1919, 1079)
+
+def test_map_pct_to_monitor_second_display_uses_its_offset():
+    """A tap on the tablet must land on THAT display's real position in the Windows desktop."""
+    m = DUAL[1]
+    assert pr.map_pct_to_monitor(0, 0, m) == (1920, 200)          # top-left of display 2
+    assert pr.map_pct_to_monitor(50, 50, m) == (1920 + 640, 200 + 400)
+    assert pr.map_pct_to_monitor(100, 100, m) == (1920 + 1279, 200 + 799)
+
+def test_map_pct_to_monitor_clamps_out_of_range():
+    m = DUAL[1]
+    assert pr.map_pct_to_monitor(150, -20, m) == (1920 + 1279, 200)
+
+def test_list_monitors_fallback_without_mss(monkeypatch):
+    monkeypatch.setattr(pr, "HAS_SCREEN", False)
+    mons = pr.list_monitors()
+    assert len(mons) == 1 and mons[0]["index"] == 1 and mons[0]["primary"] is True
+
+def test_list_monitors_parses_mss(monkeypatch):
+    class FakeSct:
+        monitors = [{"left": 0, "top": 0, "width": 3200, "height": 1080},      # union (index 0, skipped)
+                    {"left": 0, "top": 0, "width": 1920, "height": 1080},
+                    {"left": 1920, "top": 200, "width": 1280, "height": 800}]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr(pr, "HAS_SCREEN", True)
+    monkeypatch.setattr(pr, "mss", type("M", (), {"mss": staticmethod(lambda: FakeSct())}), raising=False)
+    mons = pr.list_monitors()
+    assert [m["index"] for m in mons] == [1, 2]                     # the union entry is not a display
+    assert mons[1]["left"] == 1920 and mons[1]["width"] == 1280
+    assert mons[0]["primary"] is True and mons[1]["primary"] is False
+
+def test_get_monitor_falls_back_to_primary(monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    assert pr.get_monitor(2)["left"] == 1920
+    assert pr.get_monitor(99)["index"] == 1
+    assert pr.get_monitor("junk")["index"] == 1
+
+def test_desktop_bounds_covers_all_displays(monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    b = pr.desktop_bounds()
+    assert b["left"] == 0 and b["top"] == 0
+    assert b["width"] == 1920 + 1280 and b["height"] == 1080     # display 2 sits inside vertically
+
+def test_api_monitors_requires_auth_and_lists(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    assert client.get("/api/monitors").status_code == 401
+    d = client.get("/api/monitors", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["ok"] and len(d["monitors"]) == 2 and "720p" in d["resolutions"]
+
+def test_screen_returns_display_geometry(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "cap_screen", lambda res=None, monitor=None: "IMG")
+    d = client.get("/api/screen?monitor=2&res=720p", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["img"] == "IMG" and d["monitor"]["index"] == 2 and d["monitor"]["left"] == 1920
+    assert len(d["monitors"]) == 2 and d["res"] == "720p"
+
+def test_click_on_a_second_display_lands_in_that_displays_coordinates(client, monkeypatch):
+    """The mouse really moves onto the tablet's screen area of the desktop."""
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    moves = []
+    class FakeMouse:
+        position = (0, 0)
+        def click(self, b, n=1): pass
+    fm = FakeMouse()
+    type("P", (), {"position": property(lambda self: (0, 0), lambda self, v: moves.append(v))}) 
+    class Rec:
+        def setattr(self, v): moves.append(v)
+    monkeypatch.setattr(pr, "mouse", fm, raising=False)
+    orig_set = type(fm).position
+    type(fm).position = property(lambda self: (0, 0), lambda self, v: moves.append(v))
+    try:
+        client.post("/api/click", json={"x": 50, "y": 50, "button": "left", "monitor": 2},
+                    headers={"X-Auth-Token": pr.issue_token()})
+    finally:
+        type(fm).position = orig_set
+    assert moves and moves[-1] == (1920 + 640, 200 + 400)
+
+def test_click_without_monitor_still_uses_primary_screen(client, monkeypatch):
+    moves = []
+    class FakeMouse:
+        position = (0, 0)
+        def click(self, b, n=1): pass
+    fm = FakeMouse()
+    monkeypatch.setattr(pr, "mouse", fm, raising=False)
+    orig_set = type(fm).position
+    type(fm).position = property(lambda self: (0, 0), lambda self, v: moves.append(v))
+    try:
+        client.post("/api/click", json={"x": 50, "y": 50, "button": "left"},
+                    headers={"X-Auth-Token": pr.issue_token()})
+    finally:
+        type(fm).position = orig_set
+    assert moves[-1] == (pr.SRES[0] // 2, pr.SRES[1] // 2)
+
+def test_move_can_travel_across_the_whole_desktop(client, monkeypatch):
+    """Dragging on the tablet is not trapped inside one display."""
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    moves = []
+    class FakeMouse:
+        position = (1919, 500)
+        def click(self, b, n=1): pass
+    fm = FakeMouse()
+    monkeypatch.setattr(pr, "mouse", fm, raising=False)
+    orig_set = type(fm).position
+    type(fm).position = property(lambda self: (1919, 500), lambda self, v: moves.append(v))
+    try:
+        client.post("/api/move", json={"dx": 50, "dy": 0, "monitor": 2},
+                    headers={"X-Auth-Token": pr.issue_token()})
+    finally:
+        type(fm).position = orig_set
+    assert moves and moves[-1][0] > 1920, "the cursor must be able to cross onto display 2"
+
+def test_type_raw_uses_real_keystrokes_not_the_clipboard(client, monkeypatch):
+    typed, pasted = [], []
+    monkeypatch.setattr(pr, "type_direct", lambda t: typed.append(t))
+    monkeypatch.setattr(pr, "instant_paste", lambda t: pasted.append(t))
+    h = {"X-Auth-Token": pr.issue_token()}
+    client.post("/api/type", json={"text": "hello", "raw": True}, headers=h)
+    assert typed == ["hello"] and pasted == []
+    client.post("/api/type", json={"text": "long text"}, headers=h)
+    assert pasted == ["long text"], "the phone's Send box still pastes in one go"
+
+def test_type_direct_calls_keyboard_type(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pr, "kb", type("K", (), {"type": lambda self, t: calls.append(t)})())
+    pr.type_direct("abc")
+    assert calls == ["abc"]
+    pr.type_direct("")            # nothing typed, no call
+    assert calls == ["abc"]
+
+def test_device_monitor_preference_is_remembered(client, isolated_settings, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    r = client.post("/api/pin", json={"pin": pr.PIN, "remember": True, "device_name": "My iPad",
+                                      "device_type": "tablet", "monitor": 2},
+                    environ_base={"REMOTE_ADDR": "192.168.1.60"}, headers={"User-Agent": IPAD_UA})
+    d = r.get_json()
+    assert d["ok"]
+    dev = pr.find_trusted_device(d["device_id"])
+    client.post("/api/device", json={"device_type": "tablet", "mode": "tablet", "monitor": 2},
+                headers={"X-Auth-Token": d["token"]}, environ_base={"REMOTE_ADDR": "192.168.1.60"})
+    assert pr.find_trusted_device(dev["id"])["monitor"] == 2
+
+def test_tablet_mode_has_no_text_box_or_send_button(client):
+    """Writing on the tablet is direct — no box to click, no Send button (#24)."""
+    body = client.get("/").data.decode("utf-8")
+    pane = body.split('id="tabletPane"')[1].split('<div class="tabs"')[0]
+    assert "<textarea" not in pane, "tablet view must not have a text box"
+    assert "SEND TO PC" not in pane
+    assert "kbdBar" not in pane, "no key-button rows in tablet view"
+    assert "tabletHint" in pane and "type — it goes straight to the PC" in pane
+
+def test_tablet_hides_all_other_buttons_by_css(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet .sec,body.mode-tablet .row" in body
+    assert "body.mode-tablet .tabPage{display:none!important}" in body
+
+def test_direct_typing_is_always_on_in_tablet_mode(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "raw:true" in body, "keystrokes are sent as real typing"
+    assert "viewKind!=='tablet')return false" in body or "viewKind!=='tablet')return false;" in body.replace(" ", "")
+    assert "toggleHwKb" not in body, "no on/off switch any more — the tablet is just a keyboard"
+
+
+# ================================================================ v6.4 #25 sharing + file transfer
+def test_looks_like_url():
+    assert pr.looks_like_url("https://example.com") is True
+    assert pr.looks_like_url("www.example.com/page") is True
+    assert pr.looks_like_url("hello there") is False
+    assert pr.looks_like_url("") is False
+    assert pr.looks_like_url("x" * 3000) is False
+
+def test_add_and_collect_shares():
+    pr.clear_share(clear_all=True)
+    item = pr.add_share("url", "https://example.com")
+    assert item and item["type"] == "url"
+    pr.add_share("text", "some text")
+    pr.add_share("nonsense", "x") is None
+    items = pr.pending_shares()
+    assert len(items) == 2
+    assert pr.pending_shares(since=items[-1]["ts"]) == []      # "since" filters correctly
+    pr.clear_share(item["id"])
+    assert len(pr.pending_shares()) == 1
+    pr.clear_share(clear_all=True)
+    assert pr.pending_shares() == []
+
+def test_add_share_rejects_empty_and_unknown_types():
+    pr.clear_share(clear_all=True)
+    assert pr.add_share("text", "   ") is None
+    assert pr.add_share("evil", "x") is None
+
+def test_shares_expire(monkeypatch):
+    pr.clear_share(clear_all=True)
+    item = pr.add_share("text", "old")
+    item["ts"] -= (pr.SHARE_TTL_SECONDS + 10)
+    assert pr.pending_shares() == []
+
+def test_share_pc_clipboard_detects_urls(monkeypatch):
+    pr.clear_share(clear_all=True)
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "https://example.com/x")
+    item = pr.share_pc_clipboard()
+    assert item["type"] == "url"
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "just words")
+    assert pr.share_pc_clipboard()["type"] == "clipboard"
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "   ")
+    assert pr.share_pc_clipboard() is None
+
+def test_safe_path_is_confined_to_home():
+    """The file browser must never escape the user's home folder (#25 security)."""
+    home = pr.home_root()
+    assert pr.safe_path("") == home
+    assert pr.safe_path("~") == home
+    assert pr.safe_path("Documents").startswith(home)
+    assert pr.safe_path("../../../etc/passwd") is None
+    assert pr.safe_path("/etc/passwd") is None            # absolute path outside home -> rejected
+    assert pr.safe_path("..\\..\\windows\\system32") is None
+    assert pr.safe_path("C:/Windows/System32") is None
+    assert pr.safe_path("C:\\Windows") is None
+    assert pr.safe_path("//etc/passwd") is None
+
+def test_safe_filename_strips_directories():
+    assert pr.safe_filename("../../evil.exe") == "evil.exe"
+    assert pr.safe_filename("C:\\Windows\\bad.dll") == "bad.dll"
+    assert pr.safe_filename("") 
+    assert pr.safe_filename("my report (final).pdf") == "my report (final).pdf"
+
+def test_list_directory_and_traversal(client, tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.txt").write_text("hi", encoding="utf-8")
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    d = client.get("/api/files?path=docs", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["ok"] and d["items"][0]["name"] == "a.txt"
+    bad = client.get("/api/files?path=../../etc", headers={"X-Auth-Token": pr.issue_token()})
+    assert bad.status_code == 404, "path traversal must be refused"
+
+def test_file_upload_and_download_roundtrip(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    h = {"X-Auth-Token": pr.issue_token()}
+    data = {"file": (io.BytesIO(b"hello tablet"), "note.txt")}
+    r = client.post("/api/files/upload", data=data, headers=h, content_type="multipart/form-data")
+    d = r.get_json()
+    assert d["ok"] and d["saved"][0]["name"] == "note.txt" and d["saved"][0]["size"] == 12
+    got = client.get("/api/files/download?path=note.txt", headers=h)
+    assert got.status_code == 200 and got.data == b"hello tablet"
+
+def test_upload_never_overwrites_existing_file(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    (tmp_path / "note.txt").write_text("original", encoding="utf-8")
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.post("/api/files/upload", data={"file": (io.BytesIO(b"new"), "note.txt")},
+                    headers=h, content_type="multipart/form-data")
+    assert r.get_json()["saved"][0]["name"] == "note (1).txt"
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "original"
+
+def test_download_outside_home_is_refused(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.get("/api/files/download?path=../../../etc/passwd", headers=h)
+    assert r.status_code == 404
+
+def test_oversized_upload_is_refused(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "MAX_FILE_BYTES", 10)
+    r = client.post("/api/files/upload", data={"file": (io.BytesIO(b"x" * 50), "big.bin")},
+                    headers={"X-Auth-Token": pr.issue_token()}, content_type="multipart/form-data")
+    assert r.status_code == 400 and r.get_json()["ok"] is False
+
+def test_share_and_inbox_routes(client):
+    pr.clear_share(clear_all=True)
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.post("/api/share", json={"type": "url", "value": "https://example.com"}, headers=h)
+    assert r.get_json()["ok"]
+    d = client.get("/api/inbox", headers=h).get_json()
+    assert len(d["items"]) == 1 and d["items"][0]["type"] == "url"
+    client.post("/api/inbox/ack", json={"id": d["items"][0]["id"]}, headers=h)
+    assert client.get("/api/inbox", headers=h).get_json()["items"] == []
+
+def test_share_empty_is_rejected(client):
+    r = client.post("/api/share", json={"type": "text", "value": "   "}, headers={"X-Auth-Token": pr.issue_token()})
+    assert r.status_code == 400
+
+def test_clipboard_routes(client, monkeypatch):
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "https://example.com")
+    monkeypatch.setattr(pr, "pc_clipboard_set", lambda t: True)
+    monkeypatch.setattr(pr, "instant_paste", lambda t: None)
+    h = {"X-Auth-Token": pr.issue_token()}
+    d = client.get("/api/clipboard", headers=h).get_json()
+    assert d["ok"] and d["text"] == "https://example.com" and d["is_url"] is True
+    assert client.post("/api/clipboard", json={"text": "hi"}, headers=h).get_json()["ok"] is True
+    assert client.post("/api/clipboard", json={"text": ""}, headers=h).status_code == 400
+
+def test_share_clipboard_route(client, monkeypatch):
+    pr.clear_share(clear_all=True)
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "https://example.com/a")
+    h = {"X-Auth-Token": pr.issue_token()}
+    d = client.post("/api/share/clipboard", json={}, headers=h).get_json()
+    assert d["ok"] and d["item"]["type"] == "url"
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "")
+    assert client.post("/api/share/clipboard", json={}, headers=h).status_code == 400
+
+def test_all_new_routes_require_auth(client):
+    for path in ["/api/inbox", "/api/clipboard", "/api/files", "/api/monitors"]:
+        assert client.get(path).status_code == 401, path
+    for path in ["/api/share", "/api/share/clipboard", "/api/inbox/ack", "/api/files/upload", "/api/files/send"]:
+        assert client.post(path, json={}).status_code == 401, path
+
+def test_cli_send_and_send_file(isolated_settings, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    pr.clear_share(clear_all=True)
+    assert pr.run_cli_command(pr.parse_args(["--send", "https://example.com"])) is True
+    assert "Sent" in capsys.readouterr().out
+    f = tmp_path / "doc.txt"; f.write_text("x", encoding="utf-8")
+    assert pr.run_cli_command(pr.parse_args(["--send-file", "doc.txt"])) is True
+    assert "Offered" in capsys.readouterr().out
+    assert len(pr.pending_shares()) == 2
+    assert pr.run_cli_command(pr.parse_args(["--send-file", "../etc/passwd"])) is True
+    assert "not found" in capsys.readouterr().out.lower()
+
+def test_page_has_share_and_file_ui(client):
+    body = client.get("/").data.decode("utf-8")
+    for needle in ["Share between the PC and this device", "Files between the PC and this device",
+                   "shareBanner", "Ctrl+Alt+P", "Send clipboard to tablet"]:
+        assert needle in body, needle
+
+def test_human_size():
+    assert pr.human_size(512) == "512 B"
+    assert pr.human_size(2048) == "2.0 KB"
+    assert pr.human_size(5 * 1024 * 1024) == "5.0 MB"

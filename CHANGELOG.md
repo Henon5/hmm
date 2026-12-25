@@ -1,5 +1,36 @@
 # Changelog
 
+## 6.4 — 2026-12-25
+
+### Share websites and information between the PC and the tablet (#25)
+- **Push from the PC to the tablet.** Press **Ctrl+Alt+P** on the PC (or right-click the tray icon -> *Send clipboard to tablet*, or run `PhoneRemote.py --send-clipboard`) and whatever you just copied — normally a web address — appears on the tablet by itself, ready to open in one tap. `--send <url>` and `--send-file <path>` work from the command line too.
+- **Share links and text from any device** (Settings -> *Share between the PC and this device*). Incoming shares arrive on every connected device as a banner — in tablet view nothing is added to the screen unless something actually arrives.
+- **Clipboard both ways**: read the PC clipboard on the tablet, or put text from the tablet onto the PC clipboard (optionally pasted straight in).
+- Optional *Open shared links automatically* switch.
+
+### Transfer files between the PC and the tablet (#25)
+- **Tablet -> PC**: pick or drop files and they are saved in a `PhoneRemote` folder inside the PC's Downloads. Existing files are never overwritten (a `(1)` suffix is added).
+- **PC -> tablet**: browse the PC's home folder from the tablet and save any file, or *Send* a file so every device gets a one-tap download.
+- Security: the file browser is confined to the user's home folder — absolute paths, drive letters, `..` traversal and symlinks leading outside are refused (404) — every route requires auth, uploads are capped at 200 MB, and filenames are sanitised.
+
+### Making the tablet a real second screen — without buying a monitor (#25)
+- The in-app guide now says it plainly: **no extra hardware is needed**. A free *virtual display driver* (Parsec VDD / spacedesk) adds an extra screen to Windows in software, and the tablet shows it over the Wi-Fi you already have — then you can drag a browser window off the PC screen onto the tablet and work there.
+- New buttons open the driver download page and Windows display settings on the PC (fixed, allowlisted targets only), plus *Rescan displays*.
+
+## 6.3 — 2026-12-25
+
+### Tablet mode is now literally just a screen (#24)
+- **Every button is gone from tablet view.** No text box, no *SEND TO PC*, no key rows, no arrow pad, no click buttons, no Task Manager button. The mirror fills the whole tablet display like a real monitor.
+- **Writing is direct — no box to click.** Whatever you type on the tablet's keyboard is typed on the PC, immediately, wherever the PC's cursor and focus are. There is nothing to focus and nothing to press Send on: the tablet behaves like a computer. Keystrokes are injected as real key events (`raw: true` -> `kb.type`), so your clipboard is never touched (the phone's Send box still pastes in one go for speed).
+- The small bottom-left hint is the only thing on screen besides the picture; a single gear in the corner opens Settings as an overlay, keeping the screen clean.
+
+### The tablet can be another display for the PC (#24)
+- **Multi-monitor support.** New `/api/monitors` enumerates the PC's displays with their real position in the Windows desktop, and Settings -> *This tablet IS a PC display* lets you choose which one the tablet shows.
+- **The mouse genuinely travels onto the tablet's screen.** Tapping the tablet now maps to an absolute point *inside that display's region of the desktop* (`map_pct_to_monitor`), and drags are clamped to the whole desktop instead of one screen, so you can move the mouse from the PC's monitor onto the tablet and work there.
+- `/api/screen` returns the mirrored display's geometry, so taps are letterbox-correct on any screen shape.
+- A trusted device remembers which display it is.
+- In-app guidance (Settings -> *Only one display? Add a new screen for the tablet*) explains how to give Windows an extra display (a free virtual display driver such as Parsec VDD or spacedesk, a second monitor, or an HDMI dummy plug), plus a *Rescan displays* button.
+
 ## 6.2 — 2026-12-25
 
 ### Tablet mode + device detection (#23)
