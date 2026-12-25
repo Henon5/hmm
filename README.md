@@ -274,7 +274,7 @@ In all cases keep the PIN on and treat the tunnel URL like a password.
 | Screen says "Screen loading..." | `mss`/Pillow missing? `pip install -r requirements.txt`. Check `PhoneRemote.log` for `cap_screen failed`. |
 | Clicks land in the wrong place | Make sure you're tapping the *image* (not black bars). Fullscreen mode accounts for letterboxing. |
 | Physical keyboard does nothing on Android tablet | Tap the mirrored screen once so the page receives focus. Then type: the PC window should show `Input from ... this device is reaching the PC`. If no line appears, check you opened the PC's current IP/port on the same hotspot/Wi-Fi. |
-| Mirrored picture flickers/stutters | Open ⚙️ Settings → **Picture quality → Smooth**. Frame requests are chained so they cannot overlap; Smooth also sends smaller, lower-quality JPEGs. |
+| Mirrored picture flickers/stutters | Open ⚙️ Settings → **Picture quality → Smooth**. Frames are sequential: the next frame is requested only after the previous one has loaded (`onload`), stale frames after a monitor/resolution change are dropped, and Smooth also sends smaller, lower-quality JPEGs. |
 | Tablet still shows an old version after PC update | Close and reopen the page. The page now sends `no-store`; if an installed home-screen icon remains stale, delete it and add the page again. |
 | PIN rejected | PIN changed? Check the PC window (PIN is shown there). Too many failures → wait 60 s. |
 | App exits immediately | Declined UAC elevation? Run as Administrator, or `python PhoneRemote.py --no-admin`. Check `PhoneRemote.log`. |

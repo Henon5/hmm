@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.9 — 2026-12-25
+
+### Zero-flicker frame loop: render on `onload`, then fetch (#30)
+- The mirror loop now decodes each frame in a scratch `Image` and swaps it into view **only in its `onload` handler**; the next frame is requested only after that. Before, the next fetch could start while the previous JPEG was still decoding, stacking overlapping frames on slow Wi-Fi — the visible flicker/strobe.
+- Every frame carries a sequence number plus the restart generation: if the monitor or resolution changes mid-decode, the superseded frame is **dropped**, never drawn over the current one. The 4-second safety timeout and no-overlap guard are unchanged.
+
+
 ## 6.8 — 2026-12-25
 
 ### Lossless code transfer with verification (#29)

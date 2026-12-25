@@ -1349,6 +1349,13 @@ def test_screen_frames_never_overlap(client):
     assert "scrBusy" in body and "if(scrBusy)return;" in body
     assert "function restartScreenLoop()" in body
     assert "scrGen" in body and "gen!==scrGen" in body
+    # v6.9 (#30): the next frame is requested only after the previous frame's onload,
+    # via a scratch Image; superseded frames (monitor/resolution change) are dropped.
+    assert "const pre=new Image();" in body
+    assert "pre.onload=()=>{" in body
+    assert "seq!==scrSeq" in body
+    onload_at = body.index("pre.onload=()=>{")
+    assert body.index("next frame starts only now", onload_at) > onload_at
     assert "setInterval(rScr" not in body, "frames must be chained, not fired on a fixed timer"
 
 def test_screen_quality_setting(client, monkeypatch):

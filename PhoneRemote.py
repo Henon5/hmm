@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.8"
+VERSION = "6.9"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -3117,10 +3117,10 @@ setTimeout(checkPageVersion,1500);
 // --- the next frame is requested only after the previous one has arrived (#28).
 // A fixed timer let slow Wi-Fi pile requests on top of each other, so frames arrived
 // out of order and the picture flickered. This can never overlap.
-let scrBusy=false, scrTimer=null, scrGen=0;
+let scrBusy=false, scrTimer=null, scrGen=0, scrSeq=0;
 function frameGap(){return viewKind==='tablet'?120:350}
 function restartScreenLoop(){
-    scrGen++;                                      // ignore any frame still in flight (#28)
+    scrGen++;scrSeq++;                            // drop any frame still in flight (#28, #30)
     clearInterval(scrT);scrT=null;
     clearTimeout(scrTimer);scrTimer=null;
     scrBusy=false;
@@ -3134,16 +3134,26 @@ function rScr(){
     if(!ok)return;
     if(scrBusy)return;                              // never two frames in flight (#28)
     scrBusy=true;
-    const gen=scrGen;
+    const gen=scrGen, seq=++scrSeq;                 // this frame's identity (#30)
     let settled=false;
     const done=()=>{if(settled||gen!==scrGen)return;settled=true;scrBusy=false;
         clearTimeout(scrTimer);scrTimer=setTimeout(rScr,frameGap())};
     clearTimeout(scrTimer);
-    scrTimer=setTimeout(done,4000);                // safety net if a frame never arrives
+    scrTimer=setTimeout(done,4000);                // safety net if a frame/onload never arrives
     fetch(screenUrl(),{headers:{'X-Auth-Token':authToken},cache:'no-store'}).then(r=>r.json()).then(d=>{
-        if(gen!==scrGen)return;                    // stale frame after a restart: drop it (#28)
-        if(d.img){
-            const src='data:image/jpeg;base64,'+d.img;
+        if(gen!==scrGen||seq!==scrSeq)return;      // stale frame (monitor/res changed): drop it (#30)
+        if(!d.img){
+            document.getElementById('sImg').style.display='none';
+            document.getElementById('noS').style.display='block';
+            done();return;
+        }
+        // Render ONLY after the new frame has actually loaded (#30): decode into a
+        // scratch Image first, swap it in on onload, and only then request the next
+        // frame. A slow decode can therefore never stack overlapping frames/flicker.
+        const pre=new Image();
+        pre.onload=()=>{
+            if(settled||gen!==scrGen||seq!==scrSeq)return;   // superseded while decoding: drop
+            const src=pre.src;
             document.getElementById('sImg').src=src;
             document.getElementById('sImg').style.display='block';
             document.getElementById('noS').style.display='none';
@@ -3152,8 +3162,10 @@ function rScr(){
             if(d.cursor)drawPcCursor(d.cursor);
             fc++;const now=Date.now();
             if(now-ft>3000){document.getElementById('mFps').innerText=(fc/((now-ft)/1000)).toFixed(1)+' fps';fc=0;ft=now}
-        }else{document.getElementById('sImg').style.display='none';document.getElementById('noS').style.display='block'}
-        done();
+            done();                                        // next frame starts only now (#30)
+        };
+        pre.onerror=()=>{done()};                          // undecodable frame: skip, keep looping
+        pre.src='data:image/jpeg;base64,'+d.img;
     }).catch(()=>{done()});
 }
 
