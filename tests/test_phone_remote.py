@@ -1049,3 +1049,137 @@ def test_human_size():
     assert pr.human_size(512) == "512 B"
     assert pr.human_size(2048) == "2.0 KB"
     assert pr.human_size(5 * 1024 * 1024) == "5.0 MB"
+
+
+# ================================================================ v6.5 #26 shared mouse, tablet purity, cache busting
+def test_cursor_state_reports_position_on_a_display(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (100, 200)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    c = pr.cursor_state(1)
+    assert c["visible"] is True and c["x"] == 100 and c["y"] == 200
+    assert c["pct_x"] == round(100 / 1920 * 100, 2) and c["pct_y"] == round(200 / 1080 * 100, 2)
+    assert c["in_view"] is True and c["on_monitor"] == 1
+
+def test_cursor_not_in_view_when_mouse_is_on_the_other_display(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (2000, 300)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    c = pr.cursor_state(1)                 # mirroring display 1, but the mouse is on display 2
+    assert c["in_view"] is False and c["on_monitor"] == 2
+
+def test_cursor_state_without_mouse_is_safe(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", None, raising=False)
+    assert pr.cursor_state() == {"visible": False}
+
+def test_cursor_state_is_inside_the_second_display(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (1920 + 640, 200 + 400)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    c = pr.cursor_state(2)
+    assert c["pct_x"] == 50.0 and c["pct_y"] == 50.0 and c["in_view"] is True
+
+def test_hit_edge_detects_each_side():
+    m = DUAL[0]
+    assert pr.hit_edge((1919, 500), m, "right") is True
+    assert pr.hit_edge((900, 500), m, "right") is False
+    assert pr.hit_edge((0, 500), m, "left") is True
+    assert pr.hit_edge((500, 0), m, "top") is True
+    assert pr.hit_edge((500, 1079), m, "bottom") is True
+    assert pr.hit_edge((500, 500), m, "nonsense") is False
+
+def test_edge_target_position():
+    m = DUAL[1]
+    assert pr.edge_target_position(m, "right", 50) == (m["left"] + 2, m["top"] + m["height"] // 2)
+    assert pr.edge_target_position(m, "left", 0) == (m["left"] + m["width"] - 3, m["top"])
+    assert pr.edge_target_position(m, "bottom", 50) == (m["left"] + m["width"] // 2, m["top"] + 2)
+    assert pr.edge_target_position(m, "top", 50) == (m["left"] + m["width"] // 2, m["top"] + m["height"] - 3)
+
+def test_share_mouse_step_moves_cursor_to_the_other_display(monkeypatch):
+    pushed = {"x": 1919, "y": 540}
+    moves = []
+    class FakeMouse:
+        def click(self, b, n=1): pass
+    fm = FakeMouse()
+    monkeypatch.setattr(pr, "mouse", fm, raising=False)
+    type(fm).position = property(lambda self: (pushed["x"], pushed["y"]),
+                                 lambda self, v: (moves.append(v), pushed.update({"x": v[0], "y": v[1]})))
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["share_mouse"] = True
+    pr.settings["share_mouse_edge"] = "right"
+    pr.settings["share_mouse_target"] = 2
+    holder = pr.share_mouse_step()
+    assert holder == 2 and moves, "the cursor must jump onto display 2"
+    assert moves[-1][0] >= 1920
+
+def test_share_mouse_step_idle_when_disabled(monkeypatch):
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["share_mouse"] = False
+    assert pr.share_mouse_step() is None
+
+def test_share_mouse_needs_two_displays(monkeypatch):
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["share_mouse"] = True
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (1919, 10)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: [DUAL[0]])
+    assert pr.share_mouse_step() is None
+
+def test_cursor_routes(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (10, 20)})(), raising=False)
+    h = {"X-Auth-Token": pr.issue_token()}
+    d = client.get("/api/cursor?monitor=1", headers=h).get_json()
+    assert d["ok"] and d["cursor"]["visible"] is True and d["mouse"] is True
+    assert client.get("/api/cursor").status_code == 401
+
+def test_mouse_share_route(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    monkeypatch.setattr(pr, "save_settings", lambda s: None)
+    h = {"X-Auth-Token": pr.issue_token()}
+    assert client.get("/api/mouseshare").status_code == 401
+    d = client.get("/api/mouseshare", headers=h).get_json()
+    assert d["ok"] and d["can_share"] is True and d["edge"] == "right"
+    d = client.post("/api/mouseshare", json={"enabled": True, "edge": "left", "target": 2}, headers=h).get_json()
+    assert d["enabled"] is True and d["edge"] == "left" and pr.settings["share_mouse"] is True
+    assert client.post("/api/mouseshare", json={"edge": "sideways"}, headers=h).status_code == 400
+
+def test_mouse_share_reports_when_only_one_display(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: [DUAL[0]])
+    d = client.get("/api/mouseshare", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["can_share"] is False
+
+def test_screen_frame_includes_the_cursor(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "cap_screen", lambda res=None, monitor=None: "IMG")
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (960, 540)})(), raising=False)
+    d = client.get("/api/screen?monitor=1", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["cursor"]["visible"] is True and d["cursor"]["pct_x"] == 50.0
+    assert d["version"] == pr.VERSION
+
+def test_version_route_is_public(client):
+    d = client.get("/api/version").get_json()
+    assert d["version"] == pr.VERSION
+
+def test_service_worker_cache_is_versioned(client):
+    """A tablet must never keep serving an old cached copy of the app (#26)."""
+    sw = client.get("/sw.js").data.decode("utf-8")
+    assert "pcr-v" + pr.VERSION in sw, "cache name must carry the version"
+    assert "__VER__" not in sw
+    assert "caches.delete" in sw, "old caches must be purged on activate"
+
+def test_tablet_settings_overlay_shows_only_settings(client):
+    """The phone's keyboard tab (with its text box) must never appear in tablet view (#26 fix)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet.settings-open #tab-kb,body.mode-tablet.settings-open #tab-pad" in body
+    assert "body.mode-tablet.settings-open #tab-set{display:block!important}" in body
+    assert "body.mode-tablet #t,body.mode-tablet #tab-kb,body.mode-tablet #tab-pad" in body
+
+def test_page_draws_the_pc_cursor(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "pcCursor" in body and "drawPcCursor" in body
+    assert "Shared mouse" in body and "Share the mouse between the PC and the tablet" in body
+
+def test_page_has_device_chooser_and_stale_guard(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "Use this device as:" in body and 'data-mode="tablet"' in body
+    assert "checkPageVersion" in body and 'PAGE_VERSION="' + pr.VERSION + '"' in body
+    assert "Keyboard found" in body

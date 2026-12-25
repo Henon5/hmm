@@ -1,5 +1,24 @@
 # Changelog
 
+## 6.5 — 2026-12-25
+
+### Fixed: tablet view could still show the phone's text box (#26)
+- **Bug:** opening Settings in tablet view revealed *every* tab page — including the phone's keyboard tab, with its "Type or use phone mic" text box and all the button grids. That is exactly what tablet view was supposed to remove. Now the overlay shows **only** Settings (`#tab-set`); the keyboard, touchpad and history tabs stay hidden.
+- **Bug:** in tablet view a text box could still be reachable at all. `#t`, `#tab-kb`, `#tab-pad`, Live Mode and the install box are now forcibly hidden whenever the device is in tablet view.
+
+### Fixed: the tablet could stay stuck on an old cached app (#26)
+- The service worker's cache name was a fixed string (`pcr-v7`) that never changed between releases, and old caches were never deleted — so a tablet that had loaded an earlier version could keep showing it. The cache name now carries the version (`pcr-v6.5`), activation **deletes every older cache**, and open pages are refreshed.
+- The page also compares its own version with `/api/version` and hard-reloads (clearing caches) when the PC is running something newer.
+
+### Tablet view never feels like the phone (#26)
+- **Choose the device type on the login screen**: *Use this device as: 📱 Phone / 📲 Tablet*, so a tablet can be set to tablet view immediately, without hunting through Settings.
+- **A real keyboard switches the app by itself.** The first genuine key press on a touch device switches it to tablet view (with a message) — because a device with a keyboard attached should behave like a computer, not like the phone remote.
+
+### Shared mouse between the PC and the tablet (#26)
+- **The PC's real mouse pointer is now drawn on the mirror.** Screen capture never included the cursor, so you literally could not see the mouse from the tablet. `/api/screen` now returns the true cursor position (absolute and relative to the mirrored display, plus which display it is on) and every device draws it, dimmed when the mouse is on another display.
+- **Edge-to-edge mouse sharing.** Turn on *Shared mouse* and choose the edge where the screens touch (right/left/top/bottom): push the PC cursor against that edge and it appears on the tablet's screen, keeping its relative height so the movement feels continuous. A background watcher handles the transfer without bouncing back and forth.
+- New `/api/cursor` and `GET/POST /api/mouseshare`; the Settings panel explains it, and says plainly when Windows has only one display so there is nowhere for the mouse to travel yet.
+
 ## 6.4 — 2026-12-25
 
 ### Share websites and information between the PC and the tablet (#25)

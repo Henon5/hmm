@@ -49,6 +49,8 @@ Detection uses the User-Agent **and** the device's real capabilities (touch poin
 
 ### Tablet view: it behaves like a computer, not a remote control
 
+**There is no text box in tablet view, ever.** You do not click a box and you do not press Send — you simply type, and it goes straight to the PC. Settings opens as an overlay showing *only* Settings, so the phone's keyboard tab and its button grids can never appear.
+
 Tablet mode is deliberately almost empty. The screen fills the tablet, and **there are no buttons, no text box and no Send button** - because you have a keyboard.
 
 **Just type.** The keystrokes go directly to the PC, wherever the PC's cursor and focus happen to be - exactly as if the tablet's keyboard were plugged into the computer. There is no box to click first and nothing to submit. Letters are sent in small batches, Enter/Tab/arrows/Esc/F-keys are sent as real key presses, and Ctrl/Alt/Win combinations work. Typing in the app's own Settings boxes is never intercepted. Your clipboard is never touched.
@@ -95,6 +97,18 @@ Settings -> **Share between the PC and this device**: send any link or text, or 
 - **PC -> tablet:** Settings -> **Get files from the PC** — browse the PC's home folder and tap *Save* on any file, or *Send* to offer it to all your devices for a one-tap download.
 
 Security: the browser can only reach files inside your own home folder — `..`, absolute paths, drive letters and symlinks pointing outside are refused — every request needs the session token, filenames are sanitised and transfers are capped at 200 MB.
+
+## Sharing the mouse between the PC and the tablet
+
+**The PC's real mouse pointer is drawn on the tablet's screen**, so you can always see where the mouse is (the screen picture on its own never contained the cursor). Dragging on the tablet moves that same mouse.
+
+To make one mouse travel between the two screens — like a single desk with two monitors:
+
+1. Give the PC a second display (see the next section) and set the tablet to show it.
+2. ⚙️ Settings → **Share the mouse between the PC and the tablet** → turn on **Shared mouse**.
+3. Choose the **edge where the two screens touch** (right / left / top / bottom).
+
+Now push the mouse against that edge of the PC screen and it appears on the tablet's screen at the same height — and keep going to come back. If Windows only has one display the panel says so, because there is nowhere for the mouse to travel yet.
 
 ## Making the tablet a true second screen (no extra hardware)
 
@@ -257,4 +271,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-130 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+148 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
