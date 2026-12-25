@@ -31,7 +31,7 @@ Phone Remote shows **all** of your PC's network addresses (Wi-Fi, Ethernet, hots
 | **Guest Wi-Fi / AP isolation** | Some routers block device-to-device traffic. Use a hotspot instead, or enable "AP isolation off" / "client isolation off" in router settings. |
 | **Different network / internet** | Not supported directly. See [Internet access](#internet-access). |
 
-> **Tip:** If the page looks stale after an update, hard-refresh (iOS: hold reload; Android: pull-to-refresh). The service worker now uses network-first for the main page.
+> **Tip:** The main page is sent with `Cache-Control: no-store`, so reopening `http://<pc-ip>:5000` loads the current version even over plain HTTP. If an old home-screen icon still opens a stale copy once after updating, delete that icon and add it again.
 
 ## Device types: phone view vs tablet view
 
@@ -56,6 +56,8 @@ Detection uses the User-Agent **and** the device's real capabilities (touch poin
 Tablet mode is deliberately almost empty. The screen fills the tablet, and **there are no buttons, no text box and no Send button** - because you have a keyboard.
 
 **Just type.** The keystrokes go directly to the PC, wherever the PC's cursor and focus happen to be - exactly as if the tablet's keyboard were plugged into the computer. There is no box to click first and nothing to submit. Letters are sent in small batches, Enter/Tab/arrows/Esc/F-keys are sent as real key presses, and Ctrl/Alt/Win combinations work. Typing in the app's own Settings boxes is never intercepted. Your clipboard is never touched.
+
+On Android, the page keeps an **invisible focus catcher** (not a text box, and it never opens an on-screen keyboard) so Chrome delivers physical-keyboard events to the page. If a Bluetooth keyboard seems ignored after opening the page, tap the mirrored screen once; typing then goes straight to the PC.
 
 A small hint sits in the corner (showing what you just typed) and a single gear opens Settings as an overlay, so the screen stays completely clear. To leave tablet view, use Settings -> *This Device* -> Phone.
 
@@ -148,7 +150,7 @@ Now drag any window (a browser, a folder, a document) off the PC screen onto the
 
 ## Touchscreen & mouse
 
-- **Mirror image:** tap = left-click, drag = move cursor, double-tap = double-click, right-click (long-press / two-finger tap) = right-click, pinch = scroll/zoom.
+- **Mirror image:** tap = left-click, drag = move cursor, double-tap = double-click, right-click (long-press / two-finger tap) = right-click, pinch = scroll/zoom. Pointer capture is reset safely if Android interrupts a drag.
 - **Touchpad tab:** large drag area — drag to move, tap to click, two-finger drag to scroll. Buttons for Left / Right / Double-click and Scroll.
 - **Keyboard tab:** type + SEND, Live Mode, Windows shortcuts, app launcher, media keys, custom combos.
 
@@ -170,6 +172,8 @@ Now drag any window (a browser, a folder, a document) off the PC screen onto the
 | Save History | Appends typed text to `PhoneRemote_history.txt`. |
 | Resolution | Mirror quality: 480p / 720p / 768p / 1080p. |
 | Monitor | Which display to mirror (1 = primary). |
+| Picture quality | Smooth / Balanced / Sharp. Choose **Smooth** if Wi-Fi flicker or stutter appears. |
+| Show taps & keys on the PC | Logs arriving clicks, moves, keys and typed-character counts in the PC window (typed content is not logged). |
 
 ## Trusted devices (auto-login — no more PIN)
 
@@ -248,6 +252,9 @@ In all cases keep the PIN on and treat the tunnel URL like a password.
 | "Cannot reach PC" | PC asleep? App running? Port 5000 blocked? Run `python PhoneRemote.py --no-admin` and check `PhoneRemote.log`. |
 | Screen says "Screen loading..." | `mss`/Pillow missing? `pip install -r requirements.txt`. Check `PhoneRemote.log` for `cap_screen failed`. |
 | Clicks land in the wrong place | Make sure you're tapping the *image* (not black bars). Fullscreen mode accounts for letterboxing. |
+| Physical keyboard does nothing on Android tablet | Tap the mirrored screen once so the page receives focus. Then type: the PC window should show `Input from ... this device is reaching the PC`. If no line appears, check you opened the PC's current IP/port on the same hotspot/Wi-Fi. |
+| Mirrored picture flickers/stutters | Open ⚙️ Settings → **Picture quality → Smooth**. Frame requests are chained so they cannot overlap; Smooth also sends smaller, lower-quality JPEGs. |
+| Tablet still shows an old version after PC update | Close and reopen the page. The page now sends `no-store`; if an installed home-screen icon remains stale, delete it and add the page again. |
 | PIN rejected | PIN changed? Check the PC window (PIN is shown there). Too many failures → wait 60 s. |
 | App exits immediately | Declined UAC elevation? Run as Administrator, or `python PhoneRemote.py --no-admin`. Check `PhoneRemote.log`. |
 
@@ -288,4 +295,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-162 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+172 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.6"
+VERSION = "6.7"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -67,7 +67,8 @@ DEFAULT_SETTINGS = {
     "monitor": 1, "update_repo": GITHUB_REPO, "default_mode": "auto",
     "auto_open_shared_links": False, "share_hotkey": True,
     "share_mouse": False, "share_mouse_edge": "right", "share_mouse_target": 2,
-    "mouse_ball": True, "ball_speed": "normal",
+    "mouse_ball": True, "ball_speed": "normal", "screen_quality": "balanced",
+    "log_input": True,
 }
 
 # ---------------------------------------------------------------- logging (#10)
@@ -713,6 +714,36 @@ def screen_frame(res=None, monitor=None):
     return {"img": cap_screen(res, mon["index"]), "monitor": mon,
             "monitors": list_monitors(), "res": res if res in RES_MAP else settings.get("resolution", "480p"),
             "cursor": cursor_state(mon["index"]), "version": VERSION}
+
+_input_seen = set()
+_input_count = {}
+_input_lock = threading.Lock()
+
+def log_input(kind, detail=""):
+    """
+    Log input arriving from a device (#28). The first event of each kind is logged at
+    INFO so you can SEE in the PC console that the tablet is really reaching the PC —
+    that is the fastest way to tell whether a touch problem is the tablet or the network.
+    Everything after that is logged at DEBUG so the console is not flooded.
+    """
+    if not settings.get("log_input", True):
+        return
+    who = "?"
+    try:
+        dev = trusted_device_from_key(request_device_key())
+        who = dev.get("name") if dev else (request.remote_addr or "?")
+    except Exception:
+        who = "?"
+    key = (who, kind)
+    with _input_lock:
+        first = key not in _input_seen
+        _input_seen.add(key)
+        _input_count[key] = _input_count.get(key, 0) + 1
+        n = _input_count[key]
+    if first:
+        log.info("Input from %s: %s %s  (this device is reaching the PC)", who, kind, detail)
+    else:
+        log.debug("Input #%d from %s: %s %s", n, who, kind, detail)
 
 INPUT_HELP = ("This PC cannot be controlled yet: the input driver (pynput) is not available. "
               "On the PC, install it with  pip install pynput  and restart Phone Remote.")
@@ -1386,6 +1417,13 @@ def cap_screen(res=None, monitor=None):
         res = res if res in RES_MAP else settings.get("resolution", "480p")
         size = RES_MAP.get(res, (854, 480))
         qual = RES_QUAL.get(res, 45)
+        # Screen quality lets a slow Wi-Fi link stay smooth instead of flickering (#28).
+        q = settings.get("screen_quality", "balanced")
+        if q == "smooth":
+            size = (max(320, int(size[0] * 0.6)), max(240, int(size[1] * 0.6)))
+            qual = max(25, qual - 15)
+        elif q == "sharp":
+            qual = min(85, qual + 20)
         try:
             mon_idx = int(monitor) if monitor is not None else int(settings.get("monitor", 1))
         except (TypeError, ValueError):
@@ -1670,6 +1708,11 @@ body.mode-tablet.gear-show #tabletGear{opacity:1;pointer-events:auto}
   background:radial-gradient(circle at 34% 28%,#243444,#0a1017 72%);
   border:2px solid #00ff88;box-shadow:0 6px 20px #000d}
 body.ball-on #mouseBall{display:block}
+/* Invisible focus target so Android delivers keystrokes to the page (#28).
+   It is NOT an <input>: no on-screen keyboard ever appears, and there is nothing to click. */
+#keyCatcher{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;
+  border:none;outline:none;background:transparent;font-size:16px;color:transparent;
+  overflow:hidden;pointer-events:none}
 #ballCore{position:absolute;left:50%;top:50%;width:30px;height:30px;margin:-15px 0 0 -15px;
   border-radius:50%;pointer-events:none;
   background:radial-gradient(circle at 34% 28%,#eaf6ff,#7fb2d9 55%,#20415c);
@@ -1729,6 +1772,8 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <!-- THE MOUSE BALL (#27): one mouse for the tablet and the PC at the same time.
      Drag the ball = move the PC mouse. Tap it = click. Double-tap = double click.
      Hold it = right click. Two fingers = scroll. Drag the green grip = move the ball. -->
+<div id="keyCatcher" tabindex="-1" aria-hidden="true"></div>
+
 <div id="mouseBall" role="button" aria-label="Mouse ball: drag to move the PC mouse, tap to click">
 <div id="ballGrip" aria-label="Move the ball">✥</div>
 <div id="ballCore"></div>
@@ -1961,6 +2006,16 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <p style="font-size:11px;color:#666;margin-top:6px" id="fileInfo">Files you send are saved in the PC's <b>PhoneRemote</b> folder inside Downloads.</p>
 <div id="fileList" style="max-height:45vh;overflow-y:auto;margin-top:6px"></div>
 </div>
+<div class="sec"><h3>🖥️ Picture quality</h3>
+<p style="font-size:11px;color:#888;margin:0 0 4px">If the picture flickers over Wi-Fi, set this to <b>Smooth</b>:</p>
+<div class="modeBtns" id="qualBtns">
+<button class="b gr" data-q="smooth" onclick="setQuality('smooth')">Smooth</button>
+<button class="b gr" data-q="balanced" onclick="setQuality('balanced')">Balanced</button>
+<button class="b gr" data-q="sharp" onclick="setQuality('sharp')">Sharp</button>
+</div>
+<div class="setRow" style="margin-top:10px"><div><div class="setLabel">Show taps &amp; keys on the PC</div><div class="setDesc">Prints each one in the PC window so you can see it arriving</div></div>
+<label class="toggle"><input type="checkbox" id="logInputChk" onchange="setLogInput(this.checked)" aria-label="Log taps and keys on the PC"><span class="slider"></span></label></div>
+</div>
 <div class="sec"><h3>🖱️ The mouse ball</h3>
 <div class="setRow"><div><div class="setLabel">Show the mouse ball</div><div class="setDesc">One mouse for this tablet and the PC at the same time</div></div>
 <label class="toggle"><input type="checkbox" id="ballEnable" onchange="setBall(this.checked)" aria-label="Show the mouse ball"><span class="slider"></span></label></div>
@@ -2079,6 +2134,19 @@ function authBody(extra){
     return b;
 }
 let gearT=null;
+// --- keep the page focusable so a real keyboard always reaches the PC (#28)
+function focusKeys(){
+    if(!ok)return;
+    if(document.body.classList.contains('settings-open'))return;
+    const a=document.activeElement;
+    if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'))return;   // never steal from a real box
+    const k=document.getElementById('keyCatcher');
+    if(k&&k.focus){try{k.focus({preventScroll:true})}catch(err){try{k.focus()}catch(e2){}}}
+}
+document.addEventListener('pointerdown',()=>{setTimeout(focusKeys,0)},true);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)setTimeout(focusKeys,50)});
+window.addEventListener('focus',()=>setTimeout(focusKeys,50));
+setTimeout(focusKeys,300);
 function flashGear(){
     document.body.classList.add('gear-show');
     clearTimeout(gearT);
@@ -2147,9 +2215,7 @@ function applyView(){
     document.querySelectorAll('.modeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===viewMode));
     updateTabletHint();
     applyBall();                                   // show/hide the mouse ball for this view (#27)
-    if(typeof scrT!=='undefined'&&scrT){            // tablet view refreshes faster
-        clearInterval(scrT);scrT=setInterval(rScr,viewKind==='tablet'?450:800);
-    }
+    if(typeof restartScreenLoop==='function')restartScreenLoop();   // faster in tablet view (#28)
     if(viewKind==='tablet')flashGear();else document.body.classList.remove('gear-show');
     if(viewKind!=='tablet'){
         const kbTab=document.querySelector('.tab.hideInTablet');
@@ -2174,7 +2240,7 @@ function switchToPhoneView(){setMode('phone');const kbTab=document.querySelector
 function afterModeChange(){
     applyBall();
     if(viewKind==='tablet')flashGear();else document.body.classList.remove('gear-show');
-    if(scrT){clearInterval(scrT);scrT=setInterval(rScr,viewKind==='tablet'?450:800)}
+    restartScreenLoop();
 }
 function setMode(m){
     viewMode=m;localStorage.setItem('pcr_view_mode',m);
@@ -2270,6 +2336,7 @@ function loadSettings(){
         loadConnected();
         loadMonitors();
         loadMouseShare();
+        loadQuality();
         applyView();
         applyBall();
         paintBallUi();
@@ -2380,6 +2447,23 @@ function loadMonitors(){
         if(info)info.innerText=`Showing ${m.name} (${m.width}×${m.height})`+
             (mons.length<2?' — only one display on the PC right now.':'') ;
         updateTabletHint();
+    }).catch(()=>{});
+}
+// --- picture quality + input logging (#28)
+let screenQuality=(localStorage.getItem('pcr_quality')||'balanced');
+function setQuality(q){
+    screenQuality=q;localStorage.setItem('pcr_quality',q);
+    saveSetting('screen_quality',q);paintQuality();
+}
+function setLogInput(on){saveSetting('log_input',!!on)}
+function paintQuality(){
+    document.querySelectorAll('#qualBtns .b').forEach(b=>b.classList.toggle('on',b.dataset.q===screenQuality));
+}
+function loadQuality(){
+    G('/api/settings').then(r=>r.json()).then(d=>{
+        if(d.screen_quality){screenQuality=d.screen_quality;localStorage.setItem('pcr_quality',d.screen_quality)}
+        const c=document.getElementById('logInputChk');if(c)c.checked=(d.log_input!==false);
+        paintQuality();
     }).catch(()=>{});
 }
 // --- sharing the mouse between the PC and the tablet (#26)
@@ -2586,7 +2670,9 @@ function hwActive(){
     return true;
 }
 let sawRealKey=false, kbOffered=false;
-document.addEventListener('keydown',e=>{
+function onHardwareKey(e){
+    if(e._pcrHardwareKey)return;                    // window + document both see it: once only (#28)
+    e._pcrHardwareKey=true;
     // A real key press means this device has a physical keyboard -> it should behave
     // like a computer, not like the phone remote (#26).
     if(ok&&e.isTrusted&&!sawRealKey&&viewMode!=='tablet'){
@@ -2618,7 +2704,16 @@ document.addEventListener('keydown',e=>{
     if(e.key.length===1&&!e.metaKey&&!e.ctrlKey&&!e.altKey){
         e.preventDefault();hwSendChar(e.key);
     }
-});
+}
+// Capture on window: Android only reliably delivers physical-keyboard events to the
+// focused target, so we listen in the capture phase on window AND document (#28).
+window.addEventListener('keydown',onHardwareKey,true);
+document.addEventListener('keydown',onHardwareKey,true);
+// Tab / Backspace / Space / arrows must never drive the browser instead of the PC (#28).
+window.addEventListener('keydown',e=>{
+    if(!hwActive())return;
+    if(HW_KEYS[e.key]&&e.key!=='Escape')e.preventDefault();
+},true);
 window.addEventListener('blur',hwFlush);
 function sendT2(){
     const v=document.getElementById('t2').value;if(!v)return;
@@ -2689,12 +2784,34 @@ function checkPageVersion(){
     }).catch(()=>{});
 }
 setTimeout(checkPageVersion,1500);
-function startScr(){rScr();scrT=setInterval(rScr,viewKind==='tablet'?450:800);
+// --- the next frame is requested only after the previous one has arrived (#28).
+// A fixed timer let slow Wi-Fi pile requests on top of each other, so frames arrived
+// out of order and the picture flickered. This can never overlap.
+let scrBusy=false, scrTimer=null, scrGen=0;
+function frameGap(){return viewKind==='tablet'?120:350}
+function restartScreenLoop(){
+    scrGen++;                                      // ignore any frame still in flight (#28)
+    clearInterval(scrT);scrT=null;
+    clearTimeout(scrTimer);scrTimer=null;
+    scrBusy=false;
+    if(ok)rScr();
+}
+function startScr(){restartScreenLoop();
+    setTimeout(focusKeys,50);                      // page is focused before the first key (#28)
     setInterval(pollInbox,2500);pollInbox();
     setInterval(pollCursor,180)}
 function rScr(){
     if(!ok)return;
-    fetch(screenUrl(),{headers:{'X-Auth-Token':authToken}}).then(r=>r.json()).then(d=>{
+    if(scrBusy)return;                              // never two frames in flight (#28)
+    scrBusy=true;
+    const gen=scrGen;
+    let settled=false;
+    const done=()=>{if(settled||gen!==scrGen)return;settled=true;scrBusy=false;
+        clearTimeout(scrTimer);scrTimer=setTimeout(rScr,frameGap())};
+    clearTimeout(scrTimer);
+    scrTimer=setTimeout(done,4000);                // safety net if a frame never arrives
+    fetch(screenUrl(),{headers:{'X-Auth-Token':authToken},cache:'no-store'}).then(r=>r.json()).then(d=>{
+        if(gen!==scrGen)return;                    // stale frame after a restart: drop it (#28)
         if(d.img){
             const src='data:image/jpeg;base64,'+d.img;
             document.getElementById('sImg').src=src;
@@ -2706,7 +2823,8 @@ function rScr(){
             fc++;const now=Date.now();
             if(now-ft>3000){document.getElementById('mFps').innerText=(fc/((now-ft)/1000)).toFixed(1)+' fps';fc=0;ft=now}
         }else{document.getElementById('sImg').style.display='none';document.getElementById('noS').style.display='block'}
-    }).catch(()=>{});
+        done();
+    }).catch(()=>{done()});
 }
 
 // --- Touch / mouse on mirror (#4): tap, drag, pinch-zoom, letterbox-aware coords ---
@@ -2785,7 +2903,13 @@ function bindMirror(imgEl, isFs){
         lastPointerUpT=Date.now();                  // so the touch fallback never double-fires (#27)
         downT=0;
     });
-    imgEl.addEventListener('pointercancel',()=>{clearTimeout(holdTimer);downT=0;moved=false});
+    function resetDrag(){                 // a yanked capture must never leave a stuck drag (#28)
+        clearTimeout(holdTimer);clearTimeout(fallbackTap);
+        downT=0;moved=false;held=false;pinchD=0;
+        try{imgEl.style.cursor='pointer'}catch(err){}
+    }
+    imgEl.addEventListener('pointercancel',resetDrag);
+    imgEl.addEventListener('lostpointercapture',resetDrag);
     // Belt and braces: some tablets deliver a touch without any pointer events at all.
     // Only used when pointerup never happened — otherwise every tap would click twice (#27).
     imgEl.addEventListener('touchend',e=>{
@@ -2915,8 +3039,10 @@ function paintBallUi(){
         tapT=setTimeout(()=>{clickPc('left')},260);      // single tap = click (where the mouse is)
         e.preventDefault();
     });
-    ball.addEventListener('pointercancel',()=>{clearTimeout(holdT);clearTimeout(tapT);
-        ball.classList.remove('moving');mode=null;twoTouch=false});
+    function ballReset(){clearTimeout(holdT);clearTimeout(tapT);
+        ball.classList.remove('moving');mode=null;twoTouch=false}
+    ball.addEventListener('pointercancel',ballReset);
+    ball.addEventListener('lostpointercapture',ballReset);
     // restore where the user left the ball
     try{
         const pos=JSON.parse(localStorage.getItem('pcr_ball_pos')||'null');
@@ -2945,6 +3071,9 @@ bindMirror(document.getElementById('fsImg'),true);
         if(down&&!moved&&Date.now()-downT<400){P('/api/click',{button:'left'})}
         down=false;dot.style.display='none';
     });
+    function padReset(){down=false;dot.style.display='none';moved=false}   // never stick (#28)
+    pad.addEventListener('pointercancel',padReset);
+    pad.addEventListener('lostpointercapture',padReset);
     function moveDot(e){const r=pad.getBoundingClientRect();dot.style.left=(e.clientX-r.left)+'px';dot.style.top=(e.clientY-r.top)+'px'}
 })();
 function padClick(btn){P('/api/click',{button:btn}).then(()=>document.getElementById('st').innerText='Click: '+btn)}
@@ -2966,7 +3095,15 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch
 def index():
     # Note: merely loading the login page does not add a device to "connected right now" (#23);
     # a device is listed once it has actually authenticated.
-    return render_template_string(HTML.replace("__VERSION__", VERSION))
+    resp = app.response_class(render_template_string(HTML.replace("__VERSION__", VERSION)),
+                              mimetype="text/html")
+    # Never let a browser keep an old copy of the app (#28). Over plain HTTP on a local
+    # address a service worker cannot register, so these headers are what actually stop
+    # the tablet from showing a stale version.
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
 
 @app.route("/manifest.json")
 def manifest():
@@ -3210,6 +3347,15 @@ def api_setting():
     if k == "mouse_ball":
         settings["mouse_ball"] = bool(v); save_settings(settings)
         return jsonify(ok=True, key=k, value=settings[k])
+    if k == "log_input":
+        settings["log_input"] = bool(v); save_settings(settings)
+        return jsonify(ok=True, key=k, value=settings[k])
+    if k == "screen_quality":
+        v = str(v).lower()
+        if v not in ("smooth", "balanced", "sharp"):
+            return jsonify(ok=False, error="Quality must be smooth, balanced or sharp"), 400
+        settings["screen_quality"] = v; save_settings(settings)
+        return jsonify(ok=True, key=k, value=settings[k])
     if k == "ball_speed":
         v = str(v).lower()
         if v not in ("slow", "normal", "fast"):
@@ -3367,6 +3513,7 @@ def api_type():
     d = get_json_safe()
     t = d.get("text", "")
     if t:
+        log_input("type", f"{len(t)} chars")
         if d.get("raw"):
             try:
                 type_direct(t)
@@ -3384,6 +3531,7 @@ def api_type():
 def api_key():
     k = get_json_safe().get("key", "")
     if k in SK:
+        log_input("key", k)
         try:
             kb.press(SK[k]); kb.release(SK[k])
         except Exception:
@@ -3460,6 +3608,7 @@ def api_click():
         # Never pretend the click landed — say why nothing happened (#27).
         return jsonify(ok=False, error=INPUT_HELP), 503
     try:
+        log_input("click", str(d.get("button", "left")))
         btn = d.get("button", "left")
         if "x" in d and "y" in d:
             if d.get("monitor") is not None:
@@ -3491,6 +3640,7 @@ def api_move():
     if mouse is None:
         return jsonify(ok=False, error=INPUT_HELP), 503
     try:
+        log_input("move")
         cx, cy = mouse.position
         if d.get("monitor") is not None:
             mon = get_monitor(d.get("monitor"))
@@ -3576,7 +3726,9 @@ def api_mouse_share():
 @app.route("/api/version")
 def api_version():
     """Used by the page to notice it is running an out-of-date cached copy (#26)."""
-    return jsonify(version=VERSION)
+    r = jsonify(version=VERSION)
+    r.headers["Cache-Control"] = "no-store, max-age=0"
+    return r
 
 @app.route("/api/monitors")
 @require_auth
