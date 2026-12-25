@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.14 — 2026-12-25
+
+### Fixed: app vanishing right after clicking Yes on the Windows prompt (#34b)
+- Root cause found from a user's `PhoneRemote.log`: every launch ended at `Not admin; requesting elevation.` with nothing after. On **Yes**, the app re-launched itself as administrator but passed its startup arguments wrongly (its own exe path included, unquoted), so the elevated copy died instantly in argument parsing — no window, no error. An exe inside a folder with a space in its name (e.g. `Phone Remote`) guaranteed the failure. The relaunch now passes only the real arguments, properly quoted, with the working directory pinned to the exe folder.
+- Declining the admin prompt now shows a popup explaining the app continues without admin and how to fix it properly (right-click → Run as administrator → Yes).
+- Startup writes a heartbeat line first (`Phone Remote v6.14 starting (admin=...)`) so any future stall is pinpointed in the log.
+- Workaround on v6.13: right-click `PhoneRemote.exe` → **Run as administrator** → **Yes** (bypasses the faulty relaunch entirely).
+
+
 ## 6.13 — 2026-12-25
 
 ### Startup failures are now visible instead of silent (#34)

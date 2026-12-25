@@ -48,7 +48,7 @@ import py_compile
 import traceback
 from collections import defaultdict
 
-VERSION = "6.13"
+VERSION = "6.14"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -120,6 +120,15 @@ def save_settings(s):
 settings = load_settings()
 
 # ---------------------------------------------------------------- admin / firewall (#10, #18)
+def _is_admin():
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        return os.geteuid() == 0
+    except Exception:
+        return False
+
 def ensure_admin():
     """Re-launch elevated on Windows only. Skipped via --no-admin / env / non-Windows / tests."""
     if os.environ.get("PHONEREMOTE_NO_ADMIN") == "1":
@@ -130,14 +139,28 @@ def ensure_admin():
         import ctypes
         if not ctypes.windll.shell32.IsUserAnAdmin():
             log.info("Not admin; requesting elevation.")
-            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(sys.argv), None, 1)
+            # Relaunch elevated with ONLY the real args, properly quoted, working
+            # directory pinned to the exe folder (#34b). Passing the exe path as an
+            # argument (the old space-join of sys.argv) made the elevated copy die
+            # in argparse — silently — and guaranteed failure whenever the exe sat
+            # in a folder containing a space, e.g. "Phone Remote".
+            params = subprocess.list2cmdline(sys.argv[1:])
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, APP_DIR, 1)
             if rc and int(rc) > 32:
+                log.info("Elevation accepted (rc=%s); elevated copy is starting.", rc)
                 sys.exit(0)   # elevated copy is starting
             # Declined/failed elevation used to make the app silently vanish (#33).
             log.error("Administrator request was declined (rc=%s). Continuing without admin: "
                       "the Windows Firewall rule may fail, which can block tablets on public "
                       "Wi-Fi while hotspot still works. To fix: quit Phone Remote, right-click "
                       "PhoneRemote.exe -> Run as administrator, and click Yes.", rc)
+            _warn_user("Phone Remote needs administrator permission",
+                       "You clicked No on the Windows administrator prompt.\n\n"
+                       "Phone Remote will keep starting without admin rights - it still works, "
+                       "but tablets may be blocked on public Wi-Fi (home Wi-Fi and hotspot "
+                       "usually still work).\n\n"
+                       "To fix properly: quit Phone Remote, then right-click PhoneRemote.exe "
+                       "-> 'Run as administrator' -> Yes.")
     except SystemExit:
         raise
     except Exception:
@@ -4418,6 +4441,7 @@ def run_cli_command(args):
 
 def main():
     global SERVER_IP, SERVER_IPS, SERVER_PORT, PIN
+    log.info("Phone Remote v%s starting (admin=%s).", VERSION, _is_admin())
     args = parse_args()
     if run_cli_command(args):
         return

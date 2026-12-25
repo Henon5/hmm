@@ -1692,3 +1692,25 @@ def test_startup_fatal_writes_visible_report(tmp_path, monkeypatch):
     assert "boom-test" in txt and "Traceback" in txt and pr.VERSION in txt
     src = io.open(pr.__file__, encoding="utf-8").read()
     assert "_warn_user(" in src and "PhoneRemote_startup_error.txt" in src
+
+
+def test_elevation_relaunch_uses_quoted_real_args_only():
+    """Elevated relaunch passes only real args, quoted, cwd pinned (#34b).
+
+    Regression: the old space-join of sys.argv passed the exe path as an
+    argument (strict argparse killed the elevated child silently) and broke
+    completely for exes in folders with a space, e.g. "Phone Remote" — the
+    app vanished right after the user clicked Yes on the UAC prompt.
+    """
+    src = io.open(pr.__file__, encoding="utf-8").read()
+    assert '" ".join(sys.argv)' not in src
+    assert "list2cmdline(sys.argv[1:])" in src
+    assert "APP_DIR, 1)" in src
+    assert "Elevation accepted" in src
+
+
+def test_startup_heartbeat_and_decline_popup_present():
+    """main() logs a heartbeat before argparse; declining elevation pops up (#34b)."""
+    src = io.open(pr.__file__, encoding="utf-8").read()
+    assert "starting (admin=%s)" in src
+    assert '_warn_user("Phone Remote needs administrator permission"' in src
