@@ -48,7 +48,7 @@ import py_compile
 import traceback
 from collections import defaultdict
 
-VERSION = "6.14"
+VERSION = "6.15"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -730,12 +730,20 @@ def set_device_cookie(resp, raw_key):
     return resp
 
 # ---------------------------------------------------------------- displays / second screen (#24)
+_mons_lock = threading.Lock()
+_mons_cache = {"ts": 0.0, "out": None}
+MONS_TTL = 10.0  # displays rarely change; stop creating a fresh mss session per frame (#35)
+
 def list_monitors():
     """
     Every display attached to the PC, with its real position in the Windows desktop.
     Index 1 is the primary; higher indexes are additional screens (including a virtual
     one added by a display driver). The tablet can BE any of them (#24).
     """
+    if HAS_SCREEN:
+        with _mons_lock:
+            if _mons_cache["out"] is not None and time.monotonic() - _mons_cache["ts"] < MONS_TTL:
+                return [dict(m) for m in _mons_cache["out"]]
     out = []
     if HAS_SCREEN:
         try:
@@ -751,6 +759,10 @@ def list_monitors():
     if not out:
         out = [{"index": 1, "left": 0, "top": 0, "width": SRES[0], "height": SRES[1],
                 "primary": True, "name": "Display 1"}]
+    else:
+        with _mons_lock:
+            _mons_cache["ts"] = time.monotonic()
+            _mons_cache["out"] = [dict(m) for m in out]
     return out
 
 def get_monitor(index):
@@ -1764,6 +1776,18 @@ def instant_paste(text):
         except Exception:
             log.exception("kb.type fallback failed")
 
+# ---------------------------------------------------------------- shared frame cache (#35)
+# One grab per monitor serves EVERY connected device: raw BGRA bytes are cached for
+# FRAME_FRESH seconds and re-encoded per requested size/quality, with encoded
+# results cached per frame. Before this, each device poll (~30/s) grabbed,
+# converted, resized and JPEG-encoded the whole screen again — with two or three
+# devices a small laptop melted down (lag, screen flicker, crashes).
+FRAME_FRESH = 0.05  # ~20 grabs/sec/monitor max, however many devices are watching
+_frame_lock = threading.Lock()
+_frame_raw = {}     # mon_idx -> (seq, monotonic_ts, size, bgra bytes)
+_frame_enc = {}     # (mon_idx, seq, size, qual) -> base64 JPEG str
+_frame_seq = [0]
+
 def cap_screen(res=None, monitor=None):
     """
     Grab one frame. `res`/`monitor` let EACH device choose its own quality (#23), so a
@@ -1786,15 +1810,34 @@ def cap_screen(res=None, monitor=None):
             mon_idx = int(monitor) if monitor is not None else int(settings.get("monitor", 1))
         except (TypeError, ValueError):
             mon_idx = int(settings.get("monitor", 1))
-        sct = _get_sct()
-        monitors = sct.monitors
-        if mon_idx < 1 or mon_idx >= len(monitors):
-            mon_idx = 1
-        img = sct.grab(monitors[mon_idx])
-        p = Image.frombytes('RGB', img.size, img.bgra, 'raw', 'BGRX')
+        now = time.monotonic()
+        with _frame_lock:
+            raw = _frame_raw.get(mon_idx)
+        if raw is None or (now - raw[1]) >= FRAME_FRESH:
+            sct = _get_sct()
+            monitors = sct.monitors
+            if mon_idx < 1 or mon_idx >= len(monitors):
+                mon_idx = 1
+            img = sct.grab(monitors[mon_idx])
+            with _frame_lock:
+                _frame_seq[0] += 1
+                raw = (_frame_seq[0], time.monotonic(), img.size, img.bgra)
+                _frame_raw[mon_idx] = raw
+                for k in [k for k in _frame_enc if k[0] == mon_idx]:
+                    del _frame_enc[k]
+        seq, _ts, isize, bgra = raw
+        key = (mon_idx, seq, size, qual)
+        with _frame_lock:
+            hit = _frame_enc.get(key)
+        if hit is not None:
+            return hit
+        p = Image.frombytes('RGB', isize, bgra, 'raw', 'BGRX')
         p.thumbnail(size)
         b = io.BytesIO(); p.save(b, format='JPEG', quality=qual)
-        return base64.b64encode(b.getvalue()).decode()
+        out = base64.b64encode(b.getvalue()).decode()
+        with _frame_lock:
+            _frame_enc[key] = out
+        return out
     except Exception:
         log.exception("cap_screen failed")
         return None
@@ -2062,7 +2105,7 @@ body.mode-tablet.gear-show #tabletGear{opacity:1;pointer-events:auto}
 #directDot.on{background:#00ff88}
 /* the PC's real mouse pointer, drawn on top of the mirror so every device can see it (#26) */
 #cursorLayer{position:absolute;inset:0;pointer-events:none;z-index:4}
-#pcCursor{position:absolute;width:26px;height:26px;transform:translate(-3px,-3px);display:none;
+#pcCursor{position:absolute;width:20px;height:20px;transform:translate(-3px,-3px);display:none;
   filter:drop-shadow(0 0 3px #000) drop-shadow(0 0 7px rgba(0,0,0,.85))}
 #pcCursor svg{display:block}
 #pcCursor.off{opacity:.35}
@@ -2154,7 +2197,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <button id="mFull" onclick="goFull()" aria-label="Fullscreen">⛶ Full</button>
 <div id="mTap">👆 Tap to click · Drag to move</div>
 <img id="sImg" src="" alt="PC screen mirror">
-<div id="cursorLayer"><div id="pcCursor"><svg width="26" height="26" viewBox="0 0 18 18"><path d="M2 1 L2 14 L5.5 10.8 L8 16 L10.4 15 L8 9.8 L13 9.6 Z" fill="#fff" stroke="#000" stroke-width="1.6"/></svg></div></div>
+<div id="cursorLayer"><div id="pcCursor"><svg width="20" height="20" viewBox="0 0 18 18"><path d="M2 1 L2 14 L5.5 10.8 L8 16 L10.4 15 L8 9.8 L13 9.6 Z" fill="#fff" stroke="#000" stroke-width="1.6"/></svg></div></div>
 <div id="noS">Screen loading...</div>
 <div id="tapRipple"></div>
 </div>
@@ -2166,6 +2209,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <div id="tabletPane">
 <div id="mouseBar">🖱️ shared mouse</div>
 <div id="tabletHint"><span id="directDot"></span><span id="tabletHintTxt">⌨️ type — it goes straight to the PC</span></div>
+<div id="monBtns" class="modeBtns" style="display:none"></div>
 </div>
 
 <div class="tabs" role="tablist">
@@ -2819,15 +2863,16 @@ function downloadExe(){
 // --- which PC display this device IS (#24) ---
 function loadMonitors(){
     G('/api/monitors').then(r=>r.json()).then(d=>{
-        const c=document.getElementById('monList'), info=document.getElementById('monInfo');
+        const c=document.getElementById('monList'), info=document.getElementById('monInfo'), mb=document.getElementById('monBtns');
         if(!c)return;
         const mons=d.monitors||[];
-        if(!mons.length){c.innerHTML='';if(info)info.innerText='No displays found.';return}
+        if(!mons.length){c.innerHTML='';if(mb)mb.style.display='none';if(info)info.innerText='No displays found.';return}
         if(!mons.some(m=>m.index===localMon))localMon=mons[0].index;
         c.innerHTML=mons.map(m=>`<button class="b ${m.index===localMon?'g':'gr'}" onclick="setMonitor(${m.index})">${esc(m.name)}${m.primary?' ★':''}</button>`).join('');
+        if(mb){mb.style.display=mons.length>1?'flex':'none';mb.innerHTML=mons.map(m=>`<button class="b ${m.index===localMon?'g':'gr'}" onclick="setMonitor(${m.index})">${esc(m.name)}${m.primary?' ★':''}</button>`).join('');}
         const m=mons.find(x=>x.index===localMon)||mons[0];
         if(info)info.innerText=`Showing ${m.name} (${m.width}×${m.height})`+
-            (mons.length<2?' — only one display on the PC right now.':'') ;
+            (mons.length<2?' — only one display on the PC right now.':' — if both screens show the same picture, press Win+P on the PC and choose Extend.') ;
         updateTabletHint();
     }).catch(()=>{});
 }
@@ -3310,23 +3355,32 @@ function bindMirror(imgEl, isFs){
             }
         },550);
     });
+    let pendDx=0,pendDy=0,moveFlushT=null;
+    function moveFlush(){
+        moveFlushT=null;
+        if(!pendDx&&!pendDy)return;
+        const body={dx:parseFloat(pendDx.toFixed(2)),dy:parseFloat(pendDy.toFixed(2))};
+        if(viewKind==='tablet')body.monitor=localMon;
+        pendDx=0;pendDy=0;
+        P('/api/move',body);
+    }
     imgEl.addEventListener('pointermove',e=>{
         if(!downT)return;
         const dx=e.clientX-lastX, dy=e.clientY-lastY;
         if(Math.abs(e.clientX-downX)+Math.abs(e.clientY-downY)>18){moved=true;clearTimeout(holdTimer)}
         if(moved){
-            // Drag = move the real mouse (relative). In tablet mode it is scaled to the
-            // display on screen and can travel across the whole desktop (#24).
+            // Drag = move the real mouse (relative), coalesced to ~30 sends/sec (#35):
+            // pointermove can fire 60-120x/sec and every one used to be its own POST.
+            // In tablet mode it is scaled to the display on screen (#24).
             const r=imgEl.getBoundingClientRect();
-            const relX=dx/r.width*100, relY=dy/r.height*100;
-            const body={dx:parseFloat(relX.toFixed(2)),dy:parseFloat(relY.toFixed(2))};
-            if(viewKind==='tablet')body.monitor=localMon;
-            P('/api/move',body);
+            pendDx+=dx/r.width*100; pendDy+=dy/r.height*100;
+            if(!moveFlushT)moveFlushT=setTimeout(moveFlush,33);
         }
         lastX=e.clientX;lastY=e.clientY;
     });
     imgEl.addEventListener('pointerup',e=>{
         clearTimeout(holdTimer);
+        moveFlush();
         if(!downT)return;
         const dt=Date.now()-downT;
         if(!moved&&!held&&dt<800){
@@ -3336,7 +3390,7 @@ function bindMirror(imgEl, isFs){
         downT=0;
     });
     function resetDrag(){                 // a yanked capture must never leave a stuck drag (#28)
-        clearTimeout(holdTimer);clearTimeout(fallbackTap);
+        clearTimeout(holdTimer);clearTimeout(fallbackTap);clearTimeout(moveFlushT);moveFlushT=null;pendDx=0;pendDy=0;
         downT=0;moved=false;held=false;pinchD=0;
         try{imgEl.style.cursor='pointer'}catch(err){}
     }

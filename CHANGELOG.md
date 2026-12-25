@@ -1,5 +1,16 @@
 # Changelog
 
+## 6.15 — 2026-12-25
+
+### Several devices at once no longer melt the PC (#35)
+- **Shared frame cache:** before, every device poll (~30/sec per device) made the PC grab, convert, resize and JPEG-encode the whole screen again — with two or three devices that is 60–90+ full captures per second, hence the lag, screen flicker and crashes on a small laptop. Now one grab per display serves every device (at most ~20 grabs/sec per display in total), and each encoded size/quality is computed once per frame and shared.
+- **Display list cached for 10 seconds:** listing displays used to create a fresh capture session twice per frame request; it is now cached (displays rarely change), removing more flicker/churn.
+- **Mouse drags coalesced on the tablet:** pointermove events (60–120/sec) are batched into at most ~30 mouse updates/sec, so dragging feels smoother and stops flooding the PC.
+- **PC cursor on the tablet is a bit smaller** (26px → 20px, same strong outline).
+- **Quick display switch on the tablet view:** Display 1 / Display 2 / … buttons now sit right in the tablet pane (when the PC has more than one display), next to the existing Settings picker. Settings now also reminds: if both PC screens show the same picture, Windows is set to Duplicate — press **Win+P** on the PC and choose **Extend**, then pick that display on the tablet.
+- Note on GPU use: screen capture already goes through the Windows display engine (DXGI/GDI); the bottleneck was repeating CPU JPEG work per device, which this release removes. Hardware H.264/WebRTC encoding would be a different streaming engine — not needed for this fix and not a good fit for a 1 GB GPU.
+
+
 ## 6.14 — 2026-12-25
 
 ### Fixed: app vanishing right after clicking Yes on the Windows prompt (#34b)
