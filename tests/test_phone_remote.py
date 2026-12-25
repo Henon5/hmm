@@ -1626,3 +1626,14 @@ def test_code_transfer_ui_present(client):
                    "codeAssemble", "codeFingerprint", "/api/code/chunk", "/api/code/assemble",
                    "[[END_PART]]", "Code transfers (lossless)"):
         assert needle in body, needle
+
+
+def test_device_first_contact_is_logged_once(caplog):
+    """The PC window must show when a device first reaches the app (#31) — and only then."""
+    pr.connected_devices.clear()
+    with caplog.at_level("INFO"):
+        pr.touch_device("172.20.10.9", dev_id="dev-t31", name="My Tablet", dev_type="tablet")
+        pr.touch_device("172.20.10.9", dev_id="dev-t31", name="My Tablet", dev_type="tablet")
+    hits = [r.message for r in caplog.records if "Device connected" in r.message]
+    assert hits == ["Device connected: My Tablet from 172.20.10.9 (tablet)"]
+    pr.connected_devices.clear()

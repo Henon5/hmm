@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.10 — 2026-12-25
+
+### See the moment a device connects (#31)
+- The PC window now logs `Device connected: <name> from <ip> (<type>)` the first time a tablet/phone reaches the app (at most once per device per 10 minutes of idleness — no spam). If that line never appears while you try to open the page on the tablet, the tablet is not reaching the PC at all: check the address shown in the PC window, that both devices are on the same hotspot/Wi-Fi, and that Windows Firewall allowed the app (first run as administrator helps).
+
+
 ## 6.9 — 2026-12-25
 
 ### Zero-flicker frame loop: render on `onload`, then fetch (#30)

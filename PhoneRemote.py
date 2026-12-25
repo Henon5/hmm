@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.9"
+VERSION = "6.10"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -1771,7 +1771,10 @@ def touch_device(ip, dev_id=None, name=None, dev_type=None, mode=None):
     registry is keyed by device id when we have one, otherwise by IP.
     """
     key = dev_id or ip or 'unknown'
+    is_new = False
+    label = ""
     with device_lock:
+        is_new = key not in connected_devices          # first contact from this device (#31)
         d = connected_devices.get(key) or {"ip": ip, "name": "", "type": "", "mode": "auto"}
         d["ip"] = ip or d.get("ip")
         if name:
@@ -1782,7 +1785,12 @@ def touch_device(ip, dev_id=None, name=None, dev_type=None, mode=None):
             d["mode"] = normalize_mode(mode, d.get("mode") or "auto")
         d["last_seen"] = time.time()
         connected_devices[key] = d
+        label = d.get("name") or (d.get("type") or "").capitalize() or "Device"
     prune_devices()
+    if is_new:
+        # So you can SEE the moment a tablet/phone reaches the PC — and, just as
+        # usefully, notice its absence when a device "won't connect" (#31).
+        log.info("Device connected: %s from %s (%s)", label, ip or "?", d.get("type") or "?")
 
 def connected_device_list():
     """Everyone currently connected — used by the Settings screen (#23)."""

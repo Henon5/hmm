@@ -268,7 +268,7 @@ In all cases keep the PIN on and treat the tunnel URL like a password.
 
 | Symptom | Fix |
 |---|---|
-| Page won't load on phone | Check you're on the same Wi-Fi/hotspot; try each URL shown on the PC; check Windows Firewall allows port 5000 (the app adds a rule for all profiles on start). |
+| Page won't load on phone | Check you're on the same Wi-Fi/hotspot; try each URL shown on the PC; check Windows Firewall allows port 5000 (the app adds a rule for all profiles on start). The PC window logs `Device connected: … from …` when a device first reaches the app — if that line never appears, the tablet/phone is not reaching the PC (wrong/outdated IP address, different network, or firewall). |
 | Works on iPhone but not Android/other device | Open the correct IP for that device's network (see table above). Clear browser cache / hard-refresh. |
 | "Cannot reach PC" | PC asleep? App running? Port 5000 blocked? Run `python PhoneRemote.py --no-admin` and check `PhoneRemote.log`. |
 | Screen says "Screen loading..." | `mss`/Pillow missing? `pip install -r requirements.txt`. Check `PhoneRemote.log` for `cap_screen failed`. |
@@ -317,4 +317,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-186 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+187 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
