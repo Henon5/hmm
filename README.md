@@ -45,6 +45,7 @@ Phone Remote shows **all** of your PC's network addresses (Wi-Fi, Ethernet, hots
 |---|---|
 | Auto-Start with Windows | Starts when the PC boots (registry Run key). |
 | Auto-Connect Local | Local Wi-Fi/hotspot devices skip the PIN (they still get a session token). |
+| Trusted-Device Auto-Login | Remembered devices log in without the PIN (on by default). |
 | Background Mode | Closing the window minimizes to the tray. |
 | Allow Remote (Internet) | Allows PIN-based access from non-local IPs. |
 | Allow Local Network | Allows auto-connect on your LAN/hotspot. |
@@ -53,11 +54,53 @@ Phone Remote shows **all** of your PC's network addresses (Wi-Fi, Ethernet, hots
 | Resolution | Mirror quality: 480p / 720p / 768p / 1080p. |
 | Monitor | Which display to mirror (1 = primary). |
 
+## Trusted devices (auto-login — no more PIN)
+
+Enter the PIN once on a device, tick **“Remember this device”**, and it logs itself in from then on — on that browser, in every tab, after every PC restart, and even from a different network. You never type the PIN again on that device.
+
+- **How it works:** the PC hands the browser a long random device key. The browser keeps it in `localStorage` **and** an HttpOnly cookie (`pcr_device`, valid 1 year), so new tabs, the installed home-screen app, and restarted browsers all auto-login. Only the **SHA-256 hash** of the key is stored on the PC (in `PhoneRemote_settings.json`), so the file can't be used to impersonate a device.
+- **Which browsers are trusted:** each browser/profile is a separate device, because that's where the key lives. Tick “Remember this device” once in each browser you actually use (e.g. Chrome and Safari) — after that neither asks again.
+- **Manage them:** ⚙️ Settings → **Trusted Devices** shows every trusted device with its last-seen time. Rename, remove one, or **Remove ALL trusted devices** to force the PIN everywhere again.
+- **Lock it in a hurry:** toggle *Trusted-Device Auto-Login* off in Settings (all keys stop working immediately), or run `python PhoneRemote.py --forget-device all`.
+- A trusted device skips the PIN **including over the internet** — that's the point. So only tick “Remember this device” on devices you own. Losing your phone? Remove it from Settings on another device, or run `--forget-device all` on the PC.
+
 ## Updating
 
-- **From the phone:** Settings → Update System → paste new `PhoneRemote.py` code → Apply. The app backs up the old file, syntax-checks the new one, rebuilds, and restarts.
-- **From the PC:** replace `PhoneRemote.py`, then run `GetUpdate.bat` (or `BuildEXE.bat` for a fresh build).
-- Backups are saved as `PhoneRemote.py.bak-<timestamp>`. Logs go to `PhoneRemote.log`.
+There are three ways to update, from easiest to most manual.
+
+**1. From the phone (easiest).** ⚙️ Settings → **Update System**:
+
+- The panel shows your installed version and the latest version on GitHub automatically.
+- **🔎 Check for updates** — ask GitHub right now.
+- **⬇️ Update now** — downloads the new `PhoneRemote.py`, checks it compiles, backs up the old one, installs it and restarts the app. No CMD, no Notepad, no file copying.
+- **💾 Download EXE** — fetches the ready-built `PhoneRemote.exe` from the latest GitHub release (see [Getting the EXE](#getting-the-exe)).
+
+**2. From the PC, one command.**
+
+```bat
+python PhoneRemote.py --check-update     :: is there something newer?
+python PhoneRemote.py --update           :: download + install it
+GetUpdate.bat                            :: same thing, and rebuilds the EXE too
+```
+
+**3. Manual (offline).** Paste new code in Settings → Update System → *Advanced: paste code manually* → Apply, or drop a `PhoneRemote_new.py` next to the app and run `GetUpdate.bat`.
+
+Every update is safety-first: the download is size-capped, must contain a `VERSION` line, is **syntax-checked before installing**, and the previous file is kept as `PhoneRemote.py.bak-<timestamp>`. Your PIN, settings, history and **trusted devices are preserved across updates** — they live in separate files. Updates come from `https://github.com/Henon5/hmm`; change the source in Settings → Update System if you fork it.
+
+## Getting the EXE
+
+You don't have to build anything yourself.
+
+- **Download it:** grab `PhoneRemote.exe` from the [latest release](https://github.com/Henon5/hmm/releases/latest), double-click, done. The same file is offered by the app's **💾 Download EXE** button.
+- **How it gets there:** `.github/workflows/build-exe.yml` builds `PhoneRemote.exe` on GitHub's own Windows runners on every push to `main`. Push a tag to publish it as a release:
+
+  ```bat
+  git tag v6.2 && git push origin v6.2
+  ```
+
+  GitHub builds the EXE (≈3 minutes) and attaches it to the release. You can also trigger it manually from the repo's **Actions → Build PhoneRemote.exe → Run workflow**.
+- **Build it locally instead:** double-click `BuildEXE.bat` — it installs the pinned dependencies and puts `PhoneRemote.exe` on your Desktop (takes 3–5 min).
+- **Updating an EXE install:** Windows won't let a running `.exe` overwrite itself, so the app downloads the new build as `PhoneRemote_new.exe`, then closes, swaps the file and relaunches itself in one step.
 
 ## Internet access
 
@@ -71,7 +114,9 @@ In all cases keep the PIN on and treat the tunnel URL like a password.
 
 ## Security
 
-- Every `/api/*` route requires a session token issued after PIN (or local auto-connect). Tokens expire after 12 hours.
+- Every `/api/*` route requires a session token issued after PIN, local auto-connect, or a trusted device key. Session tokens expire after 12 hours; trusted device keys last until you revoke them.
+- Trusted device keys are 256-bit random; only their SHA-256 hash is stored, and comparisons are constant-time. Revoke any device from Settings or `--forget-device all`.
+- Updates are pulled over HTTPS only, size-capped, syntax-checked, and require auth.
 - PIN attempts are rate-limited (5 failures → 60 s lockout per IP).
 - `PhoneRemote_settings.json` (contains your PIN) and `PhoneRemote_history.txt` are **git-ignored** — never commit them. If you previously committed them, rotate your PIN and purge history from git.
 - `/api/update` requires auth, backs up, and syntax-checks before replacing.
@@ -94,12 +139,18 @@ In all cases keep the PIN on and treat the tunnel URL like a password.
 ```bat
 python PhoneRemote.py --host 0.0.0.0 --port 5000 --pin 123456
 python PhoneRemote.py --no-admin --no-tray --no-firewall
+python PhoneRemote.py --check-update         :: ask GitHub for a newer version
+python PhoneRemote.py --update               :: install the newest version from GitHub
+python PhoneRemote.py --list-devices         :: show trusted devices and their ids
+python PhoneRemote.py --forget-device <id>   :: revoke one device ("all" revokes every one)
 ```
 
 ## Project layout
 
 ```
 PhoneRemote.py            # App (server + web UI + tray). Single-file for easy EXE builds.
+VERSION                   # Latest published version (read by the in-app update check).
+.github/workflows/        # CI that builds PhoneRemote.exe and publishes releases.
 BuildEXE.bat              # One-click EXE builder (pinned deps, logs to build.log).
 GetUpdate.bat             # Rebuild after replacing PhoneRemote.py.
 requirements.txt          # Pinned Python dependencies.
