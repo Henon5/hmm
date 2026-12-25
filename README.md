@@ -33,6 +33,33 @@ Phone Remote shows **all** of your PC's network addresses (Wi-Fi, Ethernet, hots
 
 > **Tip:** If the page looks stale after an update, hard-refresh (iOS: hold reload; Android: pull-to-refresh). The service worker now uses network-first for the main page.
 
+## Device types: phone view vs tablet view
+
+Phone Remote works out **what kind of device is connecting** and gives it the right interface.
+
+| | 📱 Phone view | 📲 Tablet view |
+|---|---|---|
+| Who gets it | Phones (and desktops) automatically | Tablets automatically |
+| Screen mirror | ✅ top of page | ✅ large, beside the keyboard in landscape |
+| Keyboard | Text box + Live Mode + shortcut grids | **Your tablet's real keyboard** + compact key row |
+| Phone button grids (Windows / Apps / Tabs / Edit / Media / Custom) | ✅ shown | ❌ hidden — screen and keyboard only |
+| Touchpad tab | ✅ | replaced by the bigger keyboard |
+
+Detection uses the User-Agent **and** the device's real capabilities (touch points and screen size), so an iPad whose Safari claims to be a Mac is still correctly recognised as a tablet. Android tablets (no "Mobile" in the User-Agent) are detected as tablets, Android phones as phones.
+
+**Your tablet's physical keyboard:** in tablet view tap **⌨️ Use this keyboard** and type — the keystrokes go straight to the PC. Letters are batched into a single request so it feels instant; Enter, Tab, arrows, Esc, function keys and Ctrl/Alt/Win combinations all work. Typing inside the app's own text boxes is never intercepted. Turn it off to use the on-screen text box instead.
+
+**Choosing the view yourself:** ⚙️ Settings → **This Device** → *Auto / 📱 Phone / 📲 Tablet*. Your choice is remembered **on that device**, so the tablet keeps opening in tablet view while the phone keeps opening in phone view. Tablet view also has a direct *📱 Switch to phone view* button, and Settings stays reachable from the tablet layout.
+
+## Several devices at the same time
+
+**Yes — as many devices as you like can be connected at once**, and they all work together. Your tablet can be typing on the PC while a phone shows the screen, or two people can control the PC from two different rooms.
+
+- ⚙️ Settings → **Connected right now** lists every device currently connected, with its type, view and IP address.
+- Each device keeps **its own view mode** — tablet view on the tablet, phone view on the phone.
+- Each device picks **its own mirror quality** (⚙️ Settings → *This device's mirror quality*): a tablet can watch 1080p while a phone watches 480p, at the same time, without changing the PC-wide setting.
+- Everyone controls the same PC, so the last action wins — that is the intended behaviour when two places are used at once.
+
 ## Touchscreen & mouse
 
 - **Mirror image:** tap = left-click, drag = move cursor, double-tap = double-click, right-click (long-press / two-finger tap) = right-click, pinch = scroll/zoom.
@@ -46,6 +73,8 @@ Phone Remote shows **all** of your PC's network addresses (Wi-Fi, Ethernet, hots
 | Auto-Start with Windows | Starts when the PC boots (registry Run key). |
 | Auto-Connect Local | Local Wi-Fi/hotspot devices skip the PIN (they still get a session token). |
 | Trusted-Device Auto-Login | Remembered devices log in without the PIN (on by default). |
+| This Device → Auto / Phone / Tablet | Which interface this device gets. Remembered per device. |
+| This device's mirror quality | This device's own 480p/720p/1080p, independent of other devices. |
 | Background Mode | Closing the window minimizes to the tray. |
 | Allow Remote (Internet) | Allows PIN-based access from non-local IPs. |
 | Allow Local Network | Allows auto-connect on your LAN/hotspot. |
@@ -168,4 +197,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-73 tests cover LAN/IP detection, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+92 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

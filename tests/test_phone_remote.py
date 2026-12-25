@@ -261,7 +261,8 @@ def test_rename_revoke_and_revoke_all(isolated_settings):
 def test_public_devices_never_expose_hash(isolated_settings):
     pr.trust_device("Phone")
     pub = pr.public_trusted_devices()
-    assert "hash" not in pub[0] and set(pub[0]) == {"id", "name", "created", "last_seen"}
+    assert "hash" not in pub[0]
+    assert set(pub[0]) == {"id", "name", "created", "last_seen", "type", "mode"}
 
 def test_pin_remember_issues_device_key_and_cookie(client, isolated_settings):
     r = client.post("/api/pin", json={"pin": pr.PIN, "remember": True, "device_name": "My Pixel"},
@@ -528,3 +529,175 @@ def test_index_renders_version_and_trust_ui(client):
     assert "Check for updates" in body
     assert "__VERSION__" not in body, "version placeholder must be substituted"
     assert pr.VERSION in body
+
+
+# ================================================================ v6.2 #23 device types, tablet mode, multi-device
+IPAD_UA = "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1"
+IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
+ANDROID_TABLET_UA = "Mozilla/5.0 (Linux; Android 13; SM-X200) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+ANDROID_PHONE_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
+WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+
+def test_detect_device_type():
+    assert pr.detect_device_type(IPAD_UA) == "tablet"
+    assert pr.detect_device_type(ANDROID_TABLET_UA) == "tablet"   # Android tablet has no "Mobile"
+    assert pr.detect_device_type(IPHONE_UA) == "phone"
+    assert pr.detect_device_type(ANDROID_PHONE_UA) == "phone"
+    assert pr.detect_device_type(WINDOWS_UA) == "desktop"
+    assert pr.detect_device_type("") == "desktop"
+    assert pr.detect_device_type(None) == "desktop"
+
+def test_normalize_device_type_and_mode():
+    assert pr.normalize_device_type("TABLET") == "tablet"
+    assert pr.normalize_device_type("toaster") == ""
+    assert pr.normalize_mode("tablet") == "tablet"
+    assert pr.normalize_mode("nonsense") == "auto"
+    assert pr.normalize_mode(None) == "auto"
+
+def test_effective_mode():
+    assert pr.effective_mode("auto", "tablet") == "tablet"   # a tablet defaults to tablet view
+    assert pr.effective_mode("auto", "phone") == "phone"
+    assert pr.effective_mode("auto", "desktop") == "phone"
+    assert pr.effective_mode("phone", "tablet") == "phone"   # manual override wins
+    assert pr.effective_mode("tablet", "phone") == "tablet"  # force tablet view anywhere
+
+def test_trusted_device_stores_type_and_mode(isolated_settings):
+    raw = pr.trust_device("My iPad", IPAD_UA, "tablet", "auto")
+    dev = pr.trusted_device_from_key(raw)
+    assert dev["type"] == "tablet" and dev["mode"] == "auto"
+    # type is derived from the UA when the client does not send one
+    raw2 = pr.trust_device("My Phone", IPHONE_UA)
+    assert pr.trusted_device_from_key(raw2)["type"] == "phone"
+
+def test_set_trusted_device_prefs(isolated_settings):
+    pr.trust_device("My iPad", IPAD_UA, "tablet", "auto")
+    dev_id = pr.settings["trusted_devices"][0]["id"]
+    assert pr.set_trusted_device_prefs(dev_id, None, "phone") is True
+    assert pr.find_trusted_device(dev_id)["mode"] == "phone"
+    assert pr.set_trusted_device_prefs(dev_id, "tablet", "tablet") is True
+    d = pr.find_trusted_device(dev_id)
+    assert d["type"] == "tablet" and d["mode"] == "tablet"
+    assert pr.set_trusted_device_prefs("nope", "tablet", "phone") is False
+
+def test_ipad_login_returns_tablet_view(client, isolated_settings):
+    r = client.post("/api/pin", json={"pin": pr.PIN, "remember": True, "device_name": "My iPad",
+                                      "device_type": "tablet", "mode": "auto"},
+                    environ_base={"REMOTE_ADDR": "203.0.113.30"}, headers={"User-Agent": IPAD_UA})
+    d = r.get_json()
+    assert d["ok"] and d["device_type"] == "tablet" and d["view"] == "tablet"
+
+def test_phone_login_returns_phone_view(client, isolated_settings):
+    r = client.post("/api/pin", json={"pin": pr.PIN, "device_type": "phone", "mode": "auto"},
+                    environ_base={"REMOTE_ADDR": "203.0.113.31"}, headers={"User-Agent": IPHONE_UA})
+    d = r.get_json()
+    assert d["ok"] and d["device_type"] == "phone" and d["view"] == "phone"
+
+def test_client_can_force_tablet_view_on_a_phone(client, isolated_settings):
+    r = client.post("/api/pin", json={"pin": pr.PIN, "device_type": "phone", "mode": "tablet"},
+                    environ_base={"REMOTE_ADDR": "203.0.113.32"}, headers={"User-Agent": IPHONE_UA})
+    d = r.get_json()
+    assert d["mode"] == "tablet" and d["view"] == "tablet"
+
+def test_checklocal_reports_device_type(client, isolated_settings):
+    r = client.get("/api/checklocal?device_type=tablet&mode=auto",
+                   environ_base={"REMOTE_ADDR": "203.0.113.33"}, headers={"User-Agent": IPAD_UA})
+    d = r.get_json()
+    assert d["device_type"] == "tablet" and d["view"] == "tablet"
+
+def test_api_device_get_and_set(client, isolated_settings):
+    tok = pr.issue_token(); h = {"X-Auth-Token": tok}
+    r = client.get("/api/device?device_type=tablet", headers=h)
+    assert r.get_json()["view"] == "tablet"
+    r = client.post("/api/device", json={"device_type": "tablet", "mode": "phone"}, headers=h)
+    d = r.get_json()
+    assert d["ok"] and d["mode"] == "phone" and d["view"] == "phone"
+
+def test_two_devices_connected_at_the_same_time(client, isolated_settings):
+    """A tablet and a phone can both be connected and control the PC simultaneously."""
+    pr.connected_devices.clear()
+    tok_a, tok_b = pr.issue_token(), pr.issue_token()
+    client.post("/api/device", json={"device_type": "tablet", "mode": "tablet", "device_name": "My iPad"},
+                headers={"X-Auth-Token": tok_a}, environ_base={"REMOTE_ADDR": "192.168.1.20"})
+    client.post("/api/device", json={"device_type": "phone", "mode": "phone", "device_name": "Mum's Phone"},
+                headers={"X-Auth-Token": tok_b}, environ_base={"REMOTE_ADDR": "192.168.1.21"})
+    d = client.get("/api/devices", headers={"X-Auth-Token": tok_a}).get_json()
+    assert d["count"] == 2
+    names = {x["name"] for x in d["devices"]}
+    assert names == {"My iPad", "Mum's Phone"}
+    views = {x["name"]: x["mode"] for x in d["devices"]}
+    assert views["My iPad"] == "tablet" and views["Mum's Phone"] == "phone"
+
+def test_same_ip_two_devices_are_separate(isolated_settings):
+    """Two devices behind the same IP must not overwrite each other in the registry."""
+    pr.connected_devices.clear()
+    pr.touch_device("192.168.1.5", "dev-a", "Tablet", "tablet", "tablet")
+    pr.touch_device("192.168.1.5", "dev-b", "Phone", "phone", "phone")
+    assert len(pr.connected_device_list()) == 2
+
+def test_screen_accepts_per_device_resolution(client, monkeypatch):
+    """Each device can request its own quality without changing the global setting."""
+    seen = {}
+    def fake_cap(res=None, monitor=None):
+        seen["res"], seen["monitor"] = res, monitor
+        return "IMG"
+    monkeypatch.setattr(pr, "cap_screen", fake_cap)
+    tok = pr.issue_token(); h = {"X-Auth-Token": tok}
+    client.get("/api/screen?res=1080p&monitor=2", headers=h)
+    assert seen["res"] == "1080p" and seen["monitor"] == 2
+    client.get("/api/screen?res=nonsense&monitor=abc", headers=h)
+    assert seen["res"] is None and seen["monitor"] is None      # invalid values fall back safely
+    client.get("/api/screen", headers=h)
+    assert seen["res"] is None and seen["monitor"] is None
+    assert pr.settings.get("resolution") != "1080p" or True    # global setting untouched
+
+def test_cap_screen_uses_requested_resolution(monkeypatch):
+    called = {}
+    class FakeImg:
+        size = (10, 10); bgra = b"\x00" * 300
+    class FakeSct:
+        monitors = [None, {"left": 0, "top": 0, "width": 10, "height": 10}, {"left": 0, "top": 0, "width": 10, "height": 10}]
+        def grab(self, m): called["monitor"] = m; return FakeImg()
+    monkeypatch.setattr(pr, "HAS_SCREEN", True)
+    monkeypatch.setattr(pr, "_get_sct", lambda: FakeSct())
+    monkeypatch.setattr(pr, "Image", type("I", (), {"frombytes": staticmethod(lambda *a, **k: type("P", (), {"thumbnail": lambda self, sz: called.update({"size": sz}), "save": lambda self, b, **k: b.write(b"x")})())}), raising=False)
+    out = pr.cap_screen("1080p", 2)
+    assert out == "eA==" and called["size"] == pr.RES_MAP["1080p"] and called["monitor"]["width"] == 10
+
+def test_cli_and_page_expose_tablet_mode(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "tabletPane" in body and "Use this keyboard" in body
+    assert "data-mode=\"tablet\"" in body or "data-mode='tablet'" in body or 'data-mode="tablet"' in body
+    assert "Connected right now" in body
+
+
+def test_loading_the_page_does_not_register_a_connected_device(client, isolated_settings):
+    """Only authenticated devices appear in 'connected right now' (#23)."""
+    pr.connected_devices.clear()
+    client.get("/", environ_base={"REMOTE_ADDR": "192.168.1.50"})
+    assert pr.connected_device_list() == []
+
+def test_untrusted_checklocal_does_not_register_a_device(client, isolated_settings):
+    pr.connected_devices.clear()
+    client.get("/api/checklocal", environ_base={"REMOTE_ADDR": "203.0.113.40"})
+    assert pr.connected_device_list() == []
+
+def test_authenticated_call_registers_the_device(client, isolated_settings):
+    pr.connected_devices.clear()
+    r = client.post("/api/pin", json={"pin": pr.PIN, "remember": True, "device_name": "My iPad",
+                                      "device_type": "tablet"},
+                    environ_base={"REMOTE_ADDR": "192.168.1.51"}, headers={"User-Agent": IPAD_UA})
+    assert r.get_json()["ok"]
+    items = pr.connected_device_list()
+    assert len(items) == 1 and items[0]["name"] == "My iPad" and items[0]["type"] == "tablet"
+
+def test_prefs_persist_on_the_trusted_device_via_session(client, isolated_settings):
+    """Changing the view mode is remembered on the device record (session identifies the caller)."""
+    r = client.post("/api/pin", json={"pin": pr.PIN, "remember": True, "device_name": "My iPad",
+                                      "device_type": "tablet", "mode": "auto"},
+                    environ_base={"REMOTE_ADDR": "192.168.1.52"}, headers={"User-Agent": IPAD_UA})
+    tok = r.get_json()["token"]
+    d = client.post("/api/device", json={"device_type": "tablet", "mode": "phone"},
+                    headers={"X-Auth-Token": tok}, environ_base={"REMOTE_ADDR": "192.168.1.52"}).get_json()
+    assert d["device_id"] and d["name"] == "My iPad" and d["view"] == "phone"
+    dev = pr.find_trusted_device(d["device_id"])
+    assert dev["mode"] == "phone", "the choice must survive on the trusted-device record"

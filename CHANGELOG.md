@@ -1,5 +1,28 @@
 # Changelog
 
+## 6.2 — 2026-12-25
+
+### Tablet mode + device detection (#23)
+- **The app now knows what kind of device it is.** Detection uses the User-Agent *and* real capabilities (touch points + screen size), so an iPad running Safari in "desktop" mode — which claims to be a Mac — is still recognised as a tablet.
+- **Two views:**
+  - 📱 **Phone view** — everything, exactly as before (button grids, touchpad, tabs).
+  - 📲 **Tablet view** — big screen mirror + keyboard only. All the phone button grids are hidden; the screen and keyboard sit side by side in landscape and stacked in portrait.
+- **Physical keyboard support (the point of tablet mode).** Tap *⌨️ Use this keyboard* and your tablet's own keyboard types straight onto the PC: letters are batched into one request, Enter/Tab/Arrows/Esc/F-keys go through the key endpoint, and Ctrl/Alt/Win combinations work too. The page never steals keys while you are typing in its own text boxes.
+- Tablet view also keeps a compact key row (Esc, Tab, Copy, Paste, Alt+Tab, Desktop, Lock), arrow keys, click buttons and Task Manager, plus a text box for when the keyboard is detached.
+- **You choose:** Auto (detected) / Phone / Tablet, in Settings → *This Device*. The choice is remembered on the device itself, so your tablet always opens in tablet view and your phone in phone view.
+
+### Several devices at the same time (#23)
+- **Any number of devices can be connected at once** and control the PC together — a tablet and a phone, or two people in two places.
+- Each device now has its own identity bound to its session token, so they no longer overwrite each other in the device list.
+- **Per-device mirror quality:** every device picks its own resolution (Default/480p/720p/1080p) and it is sent with each frame request (`/api/screen?res=…&monitor=…`) without changing the PC-wide setting — a tablet can watch 1080p while a phone watches 480p simultaneously.
+- New **Settings → Connected right now** panel lists every device currently connected, with its type, view and IP.
+- Merely opening the login page no longer registers a device; only authenticated devices appear in the list.
+- New endpoints: `GET/POST /api/device` (this device's type + view), richer `/api/devices` (the full connected list).
+- Trusted devices now remember their `type` and `mode`, so a device returns in the view you chose for it.
+
+### Fixes
+- `/api/checklocal` now reports `mode` and `view` for remote devices too (was missing for untrusted internet clients).
+
 ## 6.1 — 2026-12-25
 
 ### Trusted-device auto-login (#21)

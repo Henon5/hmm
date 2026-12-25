@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.1"
+VERSION = "6.2"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -64,7 +64,7 @@ DEFAULT_SETTINGS = {
     "auto_start": True, "auto_connect": True, "background_mode": True,
     "allow_remote": True, "allow_local": True, "screen_mirror": True,
     "save_history": True, "trust_devices": True, "pin": "", "resolution": "480p",
-    "monitor": 1, "update_repo": GITHUB_REPO,
+    "monitor": 1, "update_repo": GITHUB_REPO, "default_mode": "auto",
 }
 
 # ---------------------------------------------------------------- logging (#10)
@@ -216,7 +216,8 @@ SRES = (1920, 1080)
 ICON_BYTES = None
 SERVER_IP = '127.0.0.1'
 SERVER_IPS = ['127.0.0.1']
-connected_devices = {}  # ip -> last_seen timestamp (#18: expiry)
+# device id -> {"ip","name","type","mode","last_seen"} — many devices can be connected at once (#23)
+connected_devices = {}
 device_lock = threading.Lock()
 connection_status = "starting"
 history_lock = threading.Lock()
@@ -402,27 +403,49 @@ def escape_html(s):
             .replace('"', '&quot;').replace("'", '&#x27;'))
 
 # ---------------------------------------------------------------- auth (#5)
-_tokens = {}  # token -> expiry timestamp
+# token -> {"exp": ts, "device_id":…, "name":…, "type":…, "mode":…, "last_touch": ts}
+# Binding the device to its token is what lets several devices be connected at once (#23).
+_tokens = {}
 _tokens_lock = threading.Lock()
+DEVICE_TOUCH_INTERVAL = 5  # seconds between "last seen" writes per device
 _pin_attempts = defaultdict(list)  # ip -> [timestamps]
 
-def issue_token():
+def issue_token(device=None):
+    """Issue a session token, remembering which device it belongs to (#23)."""
     tok = secrets.token_urlsafe(32)
+    now = time.time()
+    rec = {"exp": now + TOKEN_TTL_SECONDS, "last_touch": 0}
+    if isinstance(device, dict):
+        rec["device_id"] = device.get("id")
+        rec["name"] = device.get("name")
+        rec["type"] = device.get("type") or ""
+        rec["mode"] = device.get("mode") or "auto"
     with _tokens_lock:
-        _tokens[tok] = time.time() + TOKEN_TTL_SECONDS
+        _tokens[tok] = rec
     return tok
 
-def is_token_valid(tok):
+def token_record(tok):
+    """The session record for a token, or None when unknown/expired."""
     if not tok:
-        return False
+        return None
     with _tokens_lock:
-        exp = _tokens.get(tok)
-        if exp is None:
-            return False
-        if exp < time.time():
+        rec = _tokens.get(tok)
+        if rec is None:
+            return None
+        if rec["exp"] < time.time():
             _tokens.pop(tok, None)
-            return False
-        return True
+            return None
+        return rec
+
+def is_token_valid(tok):
+    return token_record(tok) is not None
+
+def current_session():
+    """Session record for the request being served (None when unauthenticated)."""
+    try:
+        return getattr(g, "session", None) or token_record(get_auth_token())
+    except Exception:
+        return None
 
 def get_auth_token():
     """Token from X-Auth-Token header, Authorization: Bearer, or ?token= (last resort)."""
@@ -437,8 +460,18 @@ def require_auth(f):
     from functools import wraps
     @wraps(f)
     def wrapper(*args, **kwargs):
-        if not is_token_valid(get_auth_token()):
+        tok = get_auth_token()
+        rec = token_record(tok)
+        if rec is None:
             return jsonify(ok=False, error="unauthorized"), 401
+        g.session = rec
+        # Keep "connected devices" accurate on every call — throttled, so the 800 ms
+        # screen poll does not rewrite state constantly (#23).
+        now = time.time()
+        if now - rec.get("last_touch", 0) > DEVICE_TOUCH_INTERVAL:
+            rec["last_touch"] = now
+            touch_device(request.remote_addr, rec.get("device_id") or ("s:" + tok[:8]),
+                         rec.get("name"), rec.get("type"), rec.get("mode"))
         return f(*args, **kwargs)
     return wrapper
 
@@ -502,7 +535,7 @@ def device_label(ua):
         br = ''
     return clean_device_name(f"{kind} · {br}".strip(' ·')) or 'Device'
 
-def trust_device(name, ua=''):
+def trust_device(name, ua='', device_type=None, mode=None):
     """Register this browser as trusted. Returns the raw device key (shown once, to that browser)."""
     raw = secrets.token_urlsafe(32)
     now = time.time()
@@ -510,6 +543,8 @@ def trust_device(name, ua=''):
         "id": secrets.token_hex(6), "hash": hash_device_key(raw),
         "name": clean_device_name(name) or device_label(ua),
         "created": now, "last_seen": now,
+        "type": normalize_device_type(device_type) or detect_device_type(ua),
+        "mode": normalize_mode(mode),
     }]
     save_settings(settings)
     return raw
@@ -558,8 +593,27 @@ def revoke_all_trusted_devices():
 def public_trusted_devices():
     """Safe view for the UI: no hashes, ever."""
     return [{"id": d.get("id"), "name": d.get("name", "Device"),
-             "created": d.get("created"), "last_seen": d.get("last_seen")}
+             "created": d.get("created"), "last_seen": d.get("last_seen"),
+             "type": d.get("type") or "", "mode": d.get("mode") or "auto"}
             for d in _trusted_list()]
+
+def set_trusted_device_prefs(device_id, device_type=None, mode=None):
+    """Remember a device's type / view mode so it comes back in the same mode next time (#23)."""
+    d = find_trusted_device(device_id)
+    if not d:
+        return False
+    changed = False
+    if device_type is not None:
+        t = normalize_device_type(device_type)
+        if t:
+            d["type"] = t
+            changed = True
+    if mode is not None:
+        d["mode"] = normalize_mode(mode)
+        changed = True
+    if changed:
+        save_settings(settings)
+    return changed
 
 def request_device_key(body=None):
     """Device key from the JSON body, X-Device-Key header, or the pcr_device cookie."""
@@ -573,13 +627,53 @@ def mark_trusted_seen(dev, ip):
         save_settings(settings)
     except Exception:
         log.exception("mark_trusted_seen failed")
-    touch_device(ip)
+    touch_device(ip, dev.get("id"), dev.get("name"), dev.get("type"), dev.get("mode"))
 
 def set_device_cookie(resp, raw_key):
     """1-year cookie so every tab/browser-session on this device auto-logs-in (cookie is HttpOnly)."""
     resp.set_cookie(DEVICE_COOKIE, raw_key, max_age=365 * 24 * 3600, httponly=True,
                     samesite='Lax', path='/')
     return resp
+
+# ---------------------------------------------------------------- device types & modes (#23)
+VALID_DEVICE_TYPES = ("phone", "tablet", "desktop")
+VALID_MODES = ("auto", "phone", "tablet")
+
+def detect_device_type(ua):
+    """
+    Classify a device from its User-Agent: 'phone', 'tablet' or 'desktop'.
+    Note: iPadOS 13+ Safari claims to be a Mac, so the browser also sends its own
+    detection (touch points + screen size) — see detectDevice() in the page JS.
+    """
+    ua = (ua or "").lower()
+    if not ua:
+        return "desktop"
+    if "ipad" in ua or "tablet" in ua or "playbook" in ua or "silk" in ua:
+        return "tablet"
+    if "android" in ua:
+        # Android phones carry "Mobile"; Android tablets do not.
+        return "tablet" if "mobile" not in ua else "phone"
+    if any(t in ua for t in ("iphone", "ipod", "windows phone", "blackberry", "bb10")):
+        return "phone"
+    if "mobile" in ua:
+        return "phone"
+    return "desktop"
+
+def normalize_device_type(v, default=""):
+    v = str(v or "").strip().lower()
+    return v if v in VALID_DEVICE_TYPES else default
+
+def normalize_mode(v, default="auto"):
+    """View mode: auto (detect), phone (full remote) or tablet (screen + keyboard)."""
+    v = str(v or "").strip().lower()
+    return v if v in VALID_MODES else default
+
+def effective_mode(mode, device_type):
+    """Resolve 'auto' into the concrete UI this device should get."""
+    mode = normalize_mode(mode)
+    if mode != "auto":
+        return mode
+    return "tablet" if normalize_device_type(device_type) == "tablet" else "phone"
 
 # ---------------------------------------------------------------- in-app updater (#22)
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
@@ -852,14 +946,21 @@ def instant_paste(text):
         except Exception:
             log.exception("kb.type fallback failed")
 
-def cap_screen():
+def cap_screen(res=None, monitor=None):
+    """
+    Grab one frame. `res`/`monitor` let EACH device choose its own quality (#23), so a
+    tablet can watch 1080p while a phone watches 480p at the same time.
+    """
     if not HAS_SCREEN or not settings.get("screen_mirror", True):
         return None
     try:
-        res = settings.get("resolution", "480p")
+        res = res if res in RES_MAP else settings.get("resolution", "480p")
         size = RES_MAP.get(res, (854, 480))
         qual = RES_QUAL.get(res, 45)
-        mon_idx = int(settings.get("monitor", 1))
+        try:
+            mon_idx = int(monitor) if monitor is not None else int(settings.get("monitor", 1))
+        except (TypeError, ValueError):
+            mon_idx = int(settings.get("monitor", 1))
         sct = _get_sct()
         monitors = sct.monitors
         if mon_idx < 1 or mon_idx >= len(monitors):
@@ -915,14 +1016,38 @@ def prune_devices():
     """Expire devices not seen in 10 minutes (#18)."""
     now = time.time()
     with device_lock:
-        stale = [ip for ip, ts in connected_devices.items() if now - ts > 600]
-        for ip in stale:
-            connected_devices.pop(ip, None)
+        stale = [k for k, d in connected_devices.items() if now - d.get("last_seen", 0) > 600]
+        for k in stale:
+            connected_devices.pop(k, None)
 
-def touch_device(ip):
+def touch_device(ip, dev_id=None, name=None, dev_type=None, mode=None):
+    """
+    Record activity. Several devices can be connected simultaneously (#23), so the
+    registry is keyed by device id when we have one, otherwise by IP.
+    """
+    key = dev_id or ip or 'unknown'
     with device_lock:
-        connected_devices[ip] = time.time()
+        d = connected_devices.get(key) or {"ip": ip, "name": "", "type": "", "mode": "auto"}
+        d["ip"] = ip or d.get("ip")
+        if name:
+            d["name"] = clean_device_name(name)
+        if dev_type:
+            d["type"] = normalize_device_type(dev_type, d.get("type") or "")
+        if mode:
+            d["mode"] = normalize_mode(mode, d.get("mode") or "auto")
+        d["last_seen"] = time.time()
+        connected_devices[key] = d
     prune_devices()
+
+def connected_device_list():
+    """Everyone currently connected — used by the Settings screen (#23)."""
+    prune_devices()
+    with device_lock:
+        items = [{"id": k, "ip": v.get("ip"),
+                  "name": v.get("name") or (v.get("type") or "").capitalize() or "Device",
+                  "type": v.get("type") or "", "mode": v.get("mode") or "auto",
+                  "last_seen": v.get("last_seen")} for k, v in connected_devices.items()]
+    return sorted(items, key=lambda d: d.get("last_seen") or 0, reverse=True)
 
 MANIFEST = {"name": "PC Remote", "short_name": "PC Remote", "start_url": "/",
     "display": "standalone", "background_color": "#000", "theme_color": "#00ff88",
@@ -1029,6 +1154,30 @@ label{font-size:11px;color:#777}
 .updBtns .b{flex:1;min-width:120px}
 #updStatus{font-size:12px;color:#ff9500;margin-top:8px;min-height:16px;word-break:break-word}
 #updNotes{font-size:11px;color:#777;margin-top:6px;max-height:120px;overflow-y:auto;white-space:pre-wrap}
+/* ---- view modes (#23): phone = full remote, tablet = screen + keyboard ---- */
+.phoneOnly{}
+body.mode-tablet .phoneOnly{display:none!important}
+body.mode-tablet #ctrl{padding:10px 14px 30px;max-width:1100px;margin:0 auto}
+body.mode-tablet #mir{border-bottom-width:1px}
+body.mode-tablet #sImg{max-height:62vh;margin:0 auto}
+body.mode-tablet .tabs .hideInTablet{display:none}
+body.mode-tablet #t{height:90px;font-size:16px}
+body.mode-tablet #tabletPane{display:block}
+#tabletPane{display:none}
+#kbdBar{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+#kbdBar .b{flex:1;min-width:64px}
+#hwBar{background:#0d1a12;border:1px solid #1f3d2a;border-radius:10px;padding:10px;margin-top:8px;font-size:12px;color:#aaa}
+#hwBar b{color:#00ff88}
+#hwDot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#555;margin-right:6px}
+#hwDot.on{background:#00ff88}
+#devList2 .devRow{margin-bottom:4px}
+.modeBtns{display:flex;gap:6px;margin-top:6px}
+.modeBtns .b{flex:1}
+.modeBtns .b.on{background:#00ff88;color:#000}
+body.mode-tablet .splitWrap{display:flex;gap:12px;align-items:flex-start}
+body.mode-tablet .splitLeft{flex:1 1 58%;min-width:0}
+body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
+@media (max-width:820px){body.mode-tablet .splitWrap{display:block}}
 </style></head><body>
 
 <div id="pinS">
@@ -1044,6 +1193,7 @@ label{font-size:11px;color:#777}
 </div>
 
 <div id="main">
+<div class="splitWrap"><div class="splitLeft">
 <div id="mir">
 <div id="mLbl">🖥️ PC Screen</div>
 <div id="mFps">--</div>
@@ -1053,11 +1203,51 @@ label{font-size:11px;color:#777}
 <div id="noS">Screen loading...</div>
 <div id="tapRipple"></div>
 </div>
+</div><div class="splitRight">
 <div id="ctrl">
 
+<!-- TABLET MODE PANE (#23): screen + keyboard only, none of the phone button grids -->
+<div id="tabletPane">
+<div class="sec" style="margin-top:0"><h3>⌨️ Keyboard</h3></div>
+<div id="hwBar">
+<span id="hwDot"></span><b id="hwState">Physical keyboard: off</b> — turn it on to type on the PC with your tablet's keyboard.
+<div class="row" style="margin-top:8px">
+<button class="b g" id="hwBtn" onclick="toggleHwKb()">⌨️ Use this keyboard</button>
+<button class="b gr" onclick="sendCtrlAltDel()" aria-label="Task Manager">Task Mgr</button>
+</div>
+<div class="row" style="margin-top:6px">
+<button class="b gr" onclick="openSettingsTab()">⚙️ Settings</button>
+<button class="b gr" onclick="switchToPhoneView()">📱 Switch to phone view</button>
+</div>
+</div>
+<textarea id="t2" placeholder="…or type here and press Send" aria-label="Text to send to PC"></textarea>
+<div class="row">
+<button class="b g" style="flex:2" onclick="sendT2()" aria-label="Send text">SEND TO PC ➤</button>
+<button class="b wh" style="flex:0.6" onclick="sendEnter()" aria-label="Enter">⏎</button>
+<button class="b gr" onclick="document.getElementById('t2').value=''" aria-label="Clear">✕</button>
+</div>
+<div id="kbdBar">
+<button class="b gr" onclick="ky('esc')">Esc</button>
+<button class="b gr" onclick="ky('tab')">Tab</button>
+<button class="b gr" onclick="cb('ctrl_c')">Copy</button>
+<button class="b gr" onclick="cb('ctrl_v')">Paste</button>
+<button class="b gr" onclick="cb('alt_tab')">Alt+Tab</button>
+<button class="b bl" onclick="cb('win_d')">Desktop</button>
+<button class="b bl" onclick="cb('win_l')">Lock</button>
+</div>
+<div class="row" style="margin-top:6px">
+<button class="b gr" onclick="ky('left')" aria-label="Left">◀</button>
+<button class="b gr" onclick="ky('up')" aria-label="Up">▲</button>
+<button class="b gr" onclick="ky('down')" aria-label="Down">▼</button>
+<button class="b gr" onclick="ky('right')" aria-label="Right">▶</button>
+<button class="b o" onclick="padClick('left')" aria-label="Left click">Click</button>
+<button class="b pk" onclick="padClick('right')" aria-label="Right click">R-Click</button>
+</div>
+</div>
+
 <div class="tabs" role="tablist">
-<button class="tab active" onclick="switchTab('kb',this)" role="tab" aria-selected="true">⌨️ Keyboard</button>
-<button class="tab" onclick="switchTab('pad',this)" role="tab" aria-selected="false">🖱️ Touchpad</button>
+<button class="tab active hideInTablet" onclick="switchTab('kb',this)" role="tab" aria-selected="true">⌨️ Keyboard</button>
+<button class="tab hideInTablet" onclick="switchTab('pad',this)" role="tab" aria-selected="false">🖱️ Touchpad</button>
 <button class="tab" onclick="switchTab('hist',this)" role="tab" aria-selected="false">📜 History</button>
 <button class="tab" onclick="switchTab('set',this)" role="tab" aria-selected="false">⚙️ Settings</button>
 </div>
@@ -1082,8 +1272,8 @@ label{font-size:11px;color:#777}
 <p class="iosH" id="iosHint" style="display:none">iPhone: Tap Share ↗️ → "Add to Home Screen"</p>
 </div>
 
-<div class="sec"><button class="startB" onclick="cb('win')" aria-label="Windows Start">⊞ START / WINDOWS</button></div>
-<div class="sec"><h3>🪟 Windows</h3><div class="gd">
+<div class="sec phoneOnly"><button class="startB" onclick="cb('win')" aria-label="Windows Start">⊞ START / WINDOWS</button></div>
+<div class="sec phoneOnly"><h3>🪟 Windows</h3><div class="gd">
 <button class="b bl" onclick="cb('win_d')">⊞D Desktop</button>
 <button class="b bl" onclick="cb('win_e')">⊞E Files</button>
 <button class="b bl" onclick="cb('win_l')">⊞L Lock</button>
@@ -1093,7 +1283,7 @@ label{font-size:11px;color:#777}
 <button class="b bl" onclick="cb('win_s')">⊞⇧S Snip</button>
 <button class="b bl" onclick="cb('win_a')">⊞A Notif</button>
 </div></div>
-<div class="sec"><h3>🚀 Open Apps</h3><div class="gd">
+<div class="sec phoneOnly"><h3>🚀 Open Apps</h3><div class="gd">
 <button class="b t" onclick="la('cmd')">CMD</button>
 <button class="b t" onclick="la('powershell')">PowerShell</button>
 <button class="b t" onclick="la('notepad')">Notepad</button>
@@ -1103,13 +1293,13 @@ label{font-size:11px;color:#777}
 <button class="b t" onclick="la('taskmgr')">TaskMgr</button>
 <button class="b t" onclick="la('chrome')">Chrome</button>
 </div></div>
-<div class="sec"><h3>🪟 Tabs</h3><div class="gd">
+<div class="sec phoneOnly"><h3>🪟 Tabs</h3><div class="gd">
 <button class="b p" onclick="cb('alt_tab')">Alt+Tab</button>
 <button class="b p" onclick="cb('alt_f4')">Alt+F4</button>
 <button class="b p" onclick="cb('ctrl_w')">Ctrl+W</button>
 <button class="b p" onclick="cb('ctrl_t')">Ctrl+T</button>
 </div></div>
-<div class="sec"><h3>✏️ Edit</h3><div class="gd">
+<div class="sec phoneOnly"><h3>✏️ Edit</h3><div class="gd">
 <button class="b o" onclick="cb('ctrl_c')">Copy</button>
 <button class="b o" onclick="cb('ctrl_v')">Paste</button>
 <button class="b o" onclick="cb('ctrl_x')">Cut</button>
@@ -1119,7 +1309,7 @@ label{font-size:11px;color:#777}
 <button class="b o" onclick="cb('ctrl_s')">Save</button>
 <button class="b o" onclick="cb('ctrl_f')">Find</button>
 </div></div>
-<div class="sec"><h3>⬆️ Navigation</h3>
+<div class="sec phoneOnly"><h3>⬆️ Navigation</h3>
 <div style="display:grid;grid-template-columns:repeat(3,52px);gap:4px;justify-content:center">
 <div></div><button class="b gr" onclick="ky('up')" aria-label="Up">▲</button><div></div>
 <button class="b gr" onclick="ky('left')" aria-label="Left">◀</button>
@@ -1140,7 +1330,7 @@ label{font-size:11px;color:#777}
 <button class="b gr" onclick="ky('f5')">F5</button>
 <button class="b gr" onclick="ky('insert')">Ins</button>
 </div></div>
-<div class="sec"><h3>🎵 Media</h3><div class="gd">
+<div class="sec phoneOnly"><h3>🎵 Media</h3><div class="gd">
 <button class="b pk" onclick="md('prev')">⏮</button>
 <button class="b pk" onclick="md('play')">⏯</button>
 <button class="b pk" onclick="md('next')">⏭</button>
@@ -1148,7 +1338,7 @@ label{font-size:11px;color:#777}
 <button class="b pk" onclick="md('voldn')">🔉</button>
 <button class="b pk" onclick="md('volup')">🔊</button>
 </div></div>
-<div class="sec"><h3>⚡ Custom</h3><div class="row">
+<div class="sec phoneOnly"><h3>⚡ Custom</h3><div class="row">
 <select id="m1" style="flex:1;padding:8px;border-radius:8px;background:#1a1a1a;color:#fff;border:1px solid #444;font-size:13px;min-height:44px" aria-label="Modifier 1"><option value="">None</option><option value="ctrl">Ctrl</option><option value="alt">Alt</option><option value="win">Win</option><option value="shift">Shift</option></select>
 <select id="m2" style="flex:1;padding:8px;border-radius:8px;background:#1a1a1a;color:#fff;border:1px solid #444;font-size:13px;min-height:44px" aria-label="Modifier 2"><option value="">None</option><option value="ctrl">Ctrl</option><option value="alt">Alt</option><option value="win">Win</option><option value="shift">Shift</option></select>
 <input id="ck" placeholder="Key" maxlength="1" style="flex:1;padding:8px;border-radius:8px;background:#1a1a1a;color:#fff;border:1px solid #444;text-align:center;font-size:16px;min-height:44px" aria-label="Key">
@@ -1201,6 +1391,29 @@ label{font-size:11px;color:#777}
 <div id="connInfo" style="background:#1a1a1a;padding:10px;border-radius:8px;font-size:12px;color:#aaa"></div>
 <div id="qrBox" style="text-align:center;margin-top:8px"></div>
 </div>
+<div class="sec"><h3>📱 This Device</h3>
+<div class="updBox" id="viewInfo">detecting…</div>
+<div class="modeBtns">
+<button class="b gr" data-mode="auto" onclick="setMode('auto')">Auto</button>
+<button class="b gr" data-mode="phone" onclick="setMode('phone')">📱 Phone</button>
+<button class="b gr" data-mode="tablet" onclick="setMode('tablet')">📲 Tablet</button>
+</div>
+<p style="font-size:11px;color:#666;margin-top:6px">Phone view = every button. Tablet view = big screen + keyboard only (hides the phone buttons).</p>
+<div class="sec" style="margin-top:10px"><h3>📺 This device's mirror quality</h3>
+<div class="gd">
+<button class="b bl" onclick="setLocalRes('')">Default</button>
+<button class="b bl" onclick="setLocalRes('480p')">480p</button>
+<button class="b bl" onclick="setLocalRes('720p')">720p</button>
+<button class="b bl" onclick="setLocalRes('1080p')">1080p</button>
+</div>
+<p style="font-size:11px;color:#666;margin-top:4px" id="localResInfo">Uses the PC default.</p>
+<p style="font-size:11px;color:#555;margin-top:2px">Each device picks its own — a tablet can watch 1080p while a phone watches 480p, at the same time.</p>
+</div>
+</div>
+<div class="sec"><h3>🟢 Connected right now</h3>
+<div id="devList2"></div>
+<button class="b gr" style="width:100%;margin-top:6px" onclick="loadConnected()">🔄 Refresh</button>
+</div>
 <div class="sec"><h3>🔑 Trusted Devices (auto-login)</h3>
 <p style="font-size:11px;color:#888;margin:0 0 6px">Trusted devices open the remote instantly — no PIN, on any browser, even from another network. Remove one to lock it out.</p>
 <div id="devList"></div>
@@ -1236,7 +1449,7 @@ label{font-size:11px;color:#777}
 </div>
 
 <p class="st" id="st">Connected ✓</p>
-</div></div>
+</div></div></div></div>
 
 <!-- FULLSCREEN MIRROR -->
 <div id="fullScreen">
@@ -1250,6 +1463,12 @@ let ok=false,ls='',lt=null,scrT=null,deferredPrompt=null,fc=0,ft=Date.now(),isFu
 let deviceKey=localStorage.getItem('pcr_device_key')||'';
 let deviceId=localStorage.getItem('pcr_device_id')||'';
 let deviceName=localStorage.getItem('pcr_device_name')||'';
+// --- device kind + view mode (#23): a tablet gets screen + keyboard, a phone gets every button
+let deviceKind=localStorage.getItem('pcr_device_kind')||'';        // phone | tablet | desktop
+let viewMode=localStorage.getItem('pcr_view_mode')||'auto';        // auto | phone | tablet
+let viewKind='phone';                                              // the UI actually applied
+let localRes=localStorage.getItem('pcr_res')||'';                 // this device's own mirror quality
+let hwKb=localStorage.getItem('pcr_hwkb')==='1';                  // capture the physical keyboard?
 // Session token survives browser restarts when this device is trusted (#21).
 let authToken=(localStorage.getItem('pcr_token')||sessionStorage.getItem('pcr_token')||'');
 function saveAuth(tok){
@@ -1279,6 +1498,8 @@ function switchTab(t,btn){
 function authBody(extra){
     const b=extra||{};
     if(deviceKey)b.device_key=deviceKey;
+    b.device_type=deviceKind||detectDevice();
+    b.mode=viewMode;
     return b;
 }
 function chkPin(){
@@ -1287,7 +1508,7 @@ function chkPin(){
     fetch('/api/pin',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(authBody({pin:document.getElementById('pinI').value,remember:remember,device_name:name}))})
     .then(r=>r.json()).then(d=>{
-        if(d.ok){saveAuth(d.token);saveDevice(d.device_key,d.device_id,d.device_name);goMain();}
+        if(d.ok){saveAuth(d.token);saveDevice(d.device_key,d.device_id,d.device_name);if(d.device_type){deviceKind=d.device_type;localStorage.setItem('pcr_device_kind',deviceKind)}goMain();}
         else{document.getElementById('pinE').innerText=d.error||'❌ Wrong PIN!';document.getElementById('pinE').style.display='block';document.getElementById('pinI').value=''}
     })
     .catch(()=>{document.getElementById('pinE').innerText='Cannot reach PC';document.getElementById('pinE').style.display='block'})
@@ -1295,12 +1516,71 @@ function chkPin(){
 document.getElementById('pinI').addEventListener('keyup',e=>{if(e.key==='Enter')chkPin()});
 if(deviceName)document.getElementById('devName').value=deviceName;
 // Auto-login: trusted device key, or same network as the PC (#21).
-fetch('/api/checklocal',{headers:deviceKey?{'X-Device-Key':deviceKey}:{}}).then(r=>r.json()).then(d=>{
+deviceKind=deviceKind||detectDevice();
+fetch('/api/checklocal?device_type='+encodeURIComponent(deviceKind)+'&mode='+encodeURIComponent(viewMode),
+      {headers:deviceKey?{'X-Device-Key':deviceKey}:{}}).then(r=>r.json()).then(d=>{
+    if(d.device_type){deviceKind=d.device_type;localStorage.setItem('pcr_device_kind',deviceKind)}
+    if(d.mode&&viewMode==='auto'){viewMode=d.mode;localStorage.setItem('pcr_view_mode',viewMode)}
     if(d.trusted||d.local){saveAuth(d.token);if(d.device)saveDevice(null,null,d.device);goMain()}
+    else applyView();
 }).catch(()=>{});
 
+// --- What am I? (#23) UA first, then real capabilities: iPadOS Safari claims to be a Mac.
+function detectDevice(){
+    const ua=navigator.userAgent||'';
+    let kind='desktop';
+    if(/iPad|Tablet|PlayBook|Silk/i.test(ua))kind='tablet';
+    else if(/Android/i.test(ua))kind=/Mobile/i.test(ua)?'phone':'tablet';
+    else if(/iPhone|iPod|Windows Phone/i.test(ua))kind='phone';
+    else if(/Mobile/i.test(ua))kind='phone';
+    else if(/Macintosh/i.test(ua)&&(navigator.maxTouchPoints||0)>1)kind='tablet'; // iPadOS desktop mode
+    else if((navigator.maxTouchPoints||0)>1&&Math.min(screen.width,screen.height)>=700)kind='tablet';
+    return kind;
+}
+function effectiveView(){
+    if(viewMode==='phone'||viewMode==='tablet')return viewMode;
+    return (deviceKind||detectDevice())==='tablet'?'tablet':'phone';
+}
+function applyView(){
+    viewKind=effectiveView();
+    document.body.classList.toggle('mode-tablet',viewKind==='tablet');
+    document.body.classList.toggle('mode-phone',viewKind!=='tablet');
+    const v=document.getElementById('viewInfo');
+    if(v)v.innerText=(deviceKind||'?')+' · '+viewKind+' view'+(hwKb&&viewKind==='tablet'?' · keyboard captured':'');
+    const b=document.getElementById('hwBtn');
+    if(b){b.innerText=hwKb?'⌨️ Stop using this keyboard':'⌨️ Use this keyboard';b.className='b '+(hwKb?'pk':'g')}
+    const dot=document.getElementById('hwDot');if(dot)dot.className=hwKb?'on':'';
+    const hs=document.getElementById('hwState');
+    if(hs)hs.innerText='Physical keyboard: '+(hwKb?'ON — keys go to the PC':'off');
+    document.querySelectorAll('.modeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===viewMode));
+    // In tablet mode the Keyboard/Touchpad tabs are hidden — never leave the user on one (#23).
+    const cur=document.querySelector('.tab.active');
+    if(viewKind==='tablet'&&cur&&cur.classList.contains('hideInTablet'))openSettingsTab();
+    if(viewKind!=='tablet'){
+        const kbTab=document.querySelector('.tab.hideInTablet');
+        if(kbTab&&document.querySelectorAll('.tabPage.active').length===0)switchTab('kb',kbTab);
+    }
+}
+function openSettingsTab(){
+    const b=document.querySelectorAll('.tab')[3];
+    if(b)switchTab('set',b);
+}
+function switchToPhoneView(){setMode('phone');const kbTab=document.querySelector('.tab.hideInTablet');if(kbTab)switchTab('kb',kbTab)}
+function setMode(m){
+    viewMode=m;localStorage.setItem('pcr_view_mode',m);
+    applyView();
+    P('/api/device',{device_type:deviceKind,mode:m}).then(r=>r.json()).then(d=>{
+        document.getElementById('st').innerText='View: '+(d.view||m);
+    }).catch(()=>{});
+}
+function toggleHwKb(){
+    hwKb=!hwKb;localStorage.setItem('pcr_hwkb',hwKb?'1':'0');applyView();
+    document.getElementById('st').innerText=hwKb?'Keyboard captured — type away':'Keyboard released';
+}
 function goMain(){
-    ok=true;document.getElementById('pinS').style.display='none';document.getElementById('main').style.display='block';startScr();
+    ok=true;document.getElementById('pinS').style.display='none';document.getElementById('main').style.display='block';
+    if(!deviceKind){deviceKind=detectDevice();localStorage.setItem('pcr_device_kind',deviceKind)}
+    applyView();startScr();
 }
 function forgetThisDevice(){
     fetch('/api/trust',{method:'POST',headers:authHeaders(),body:JSON.stringify({action:'revoke',id:deviceId,device_key:deviceKey})})
@@ -1377,6 +1657,10 @@ function loadSettings(){
         window._frozen=!!d.frozen;window._ver=d.version;
         renderDevices(d.trusted_devices||[],d.current_device,d.trusted_here);
         checkUpdate(false);
+        loadConnected();
+        applyView();
+        const lr=document.getElementById('localResInfo');
+        if(lr)lr.innerText=localRes?('This device: '+localRes):'Uses the PC default ('+(d.resolution||'480p')+').';
     }).catch(()=>{});
 }
 function fmtDate(ts){if(!ts)return 'never';try{return new Date(ts*1000).toLocaleString()}catch(e){return '--'}}
@@ -1466,6 +1750,21 @@ function downloadExe(){
         if(d.replaced)setTimeout(()=>location.reload(),8000);
     }).catch(()=>{st.innerText='Download failed'});
 }
+function setLocalRes(r){
+    localRes=r;localStorage.setItem('pcr_res',r);
+    const i=document.getElementById('localResInfo');
+    if(i)i.innerText=r?('This device: '+r):'Uses the PC default.';
+    document.getElementById('st').innerText='Quality: '+(r||'default');
+}
+function loadConnected(){
+    G('/api/devices').then(r=>r.json()).then(d=>{
+        const c=document.getElementById('devList2');
+        if(!c)return;
+        const list=d.devices||[];
+        if(!list.length){c.innerHTML='<p style="font-size:12px;color:#555">No devices connected.</p>';return}
+        c.innerHTML=list.map(v=>`<div class="devRow"><div class="devName">${esc(v.name||v.ip||'Device')}${v.id&&v.id===deviceId?' <span style="color:#00ff88">(this device)</span>':''}<div class="devMeta">${esc(v.type||'unknown')} · ${esc(v.mode||'auto')} view · ${esc(v.ip||'')}</div></div></div>`).join('');
+    }).catch(()=>{});
+}
 function setSetting(k,v){P('/api/setting',{key:k,value:v}).then(()=>document.getElementById('st').innerText='Saved: '+k)}
 function setRes(r){P('/api/setting',{key:'resolution',value:r}).then(()=>{document.getElementById('resInfo').innerText='Current: '+r;document.getElementById('st').innerText='Resolution: '+r})}
 
@@ -1480,10 +1779,70 @@ function applyUpdate(){
     }).catch(()=>{document.getElementById('updateStatus').innerText='Update failed'});
 }
 
+function screenUrl(){
+    let u='/api/screen';
+    const q=[];
+    if(localRes)q.push('res='+encodeURIComponent(localRes));
+    if(q.length)u+='?'+q.join('&');
+    return u;
+}
+// --- Physical keyboard capture (tablet mode) (#23) ---
+// Printable characters are batched into one /api/type call; special keys go through /api/key
+// and modifier combos through /api/custom, so typing feels native on a real keyboard.
+const HW_KEYS={
+    'Enter':'enter','Backspace':'backspace','Tab':'tab','Escape':'esc',' ':'space',
+    'ArrowUp':'up','ArrowDown':'down','ArrowLeft':'left','ArrowRight':'right',
+    'Delete':'delete','Home':'home','End':'end','PageUp':'pgup','PageDown':'pgdn','Insert':'insert',
+    'F1':'f1','F2':'f2','F3':'f3','F4':'f4','F5':'f5','F6':'f6','F7':'f7','F8':'f8',
+    'F9':'f9','F10':'f10','F11':'f11','F12':'f12'
+};
+let hwBuf='',hwT=null;
+function hwFlush(){
+    if(!hwBuf)return;
+    const text=hwBuf;hwBuf='';
+    P('/api/type',{text:text}).then(()=>{document.getElementById('st').innerText='⌨️ '+text.slice(-12)}).catch(()=>{});
+}
+function hwSendChar(ch){hwBuf+=ch;clearTimeout(hwT);hwT=setTimeout(hwFlush,120)}
+function hwActive(){
+    if(!ok||viewKind!=='tablet'||!hwKb)return false;
+    const a=document.activeElement;
+    // never steal keys while the user is typing into one of our own text boxes
+    if(a&&(a.tagName==='TEXTAREA'||a.tagName==='INPUT'))return false;
+    return true;
+}
+document.addEventListener('keydown',e=>{
+    if(!hwActive())return;
+    const mod=e.ctrlKey||e.altKey||e.metaKey;
+    if(mod&&e.key.length===1){
+        e.preventDefault();hwFlush();
+        const keys=[];
+        if(e.ctrlKey)keys.push('ctrl');
+        if(e.altKey)keys.push('alt');
+        if(e.metaKey)keys.push('win');
+        if(e.shiftKey)keys.push('shift');
+        keys.push(e.key.toLowerCase());
+        P('/api/custom',{keys:keys}).then(()=>{document.getElementById('st').innerText=keys.join('+')}).catch(()=>{});
+        return;
+    }
+    if(HW_KEYS[e.key]){
+        e.preventDefault();hwFlush();
+        P('/api/key',{key:HW_KEYS[e.key]}).then(()=>{document.getElementById('st').innerText='⌨️ '+e.key}).catch(()=>{});
+        return;
+    }
+    if(e.key.length===1&&!e.metaKey&&!e.ctrlKey&&!e.altKey){
+        e.preventDefault();hwSendChar(e.key);
+    }
+});
+window.addEventListener('blur',hwFlush);
+function sendT2(){
+    const v=document.getElementById('t2').value;if(!v)return;
+    P('/api/type',{text:v}).then(()=>{document.getElementById('st').innerText='Sent!';document.getElementById('t2').value=''});
+}
+function sendCtrlAltDel(){P('/api/combo',{combo:'ctrl_shift_esc'}).then(()=>document.getElementById('st').innerText='Task Manager')}
 function startScr(){rScr();scrT=setInterval(rScr,800)}
 function rScr(){
     if(!ok)return;
-    fetch('/api/screen',{headers:{'X-Auth-Token':authToken}}).then(r=>r.json()).then(d=>{
+    fetch(screenUrl(),{headers:{'X-Auth-Token':authToken}}).then(r=>r.json()).then(d=>{
         if(d.img){
             const src='data:image/jpeg;base64,'+d.img;
             document.getElementById('sImg').src=src;
@@ -1604,7 +1963,8 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch
 # ===== ROUTES =====
 @app.route("/")
 def index():
-    touch_device(request.remote_addr or 'unknown')
+    # Note: merely loading the login page does not add a device to "connected right now" (#23);
+    # a device is listed once it has actually authenticated.
     return render_template_string(HTML.replace("__VERSION__", VERSION))
 
 @app.route("/manifest.json")
@@ -1624,32 +1984,55 @@ def icon():
 @app.route("/api/checklocal")
 def api_checklocal():
     ip = request.remote_addr or 'unknown'
-    touch_device(ip)
+    body_type = request.args.get("device_type")
+    body_mode = request.args.get("mode")
     dev = trusted_device_from_key(request_device_key())
     if dev:
         # Trusted device (#21): logs straight in — no PIN, works over the internet too.
         mark_trusted_seen(dev, ip)
+        dtype = normalize_device_type(body_type) or dev.get("type") or detect_device_type(request.headers.get('User-Agent', ''))
+        mode = dev.get("mode") or normalize_mode(body_mode)
         return jsonify(local=is_local_client(), trusted=True, device=dev.get("name"),
-                       token=issue_token())
+                       device_id=dev.get("id"), device_type=dtype, mode=mode,
+                       view=effective_mode(mode, dtype), token=issue_token(dev))
+    ua_type = normalize_device_type(body_type) or detect_device_type(request.headers.get('User-Agent', ''))
     local = is_local_client() and settings.get("allow_local", True)
     if local:
-        return jsonify(local=True, trusted=False, token=issue_token())
-    return jsonify(local=False, trusted=False)
+        sess = {"id": None, "name": None, "type": ua_type, "mode": normalize_mode(body_mode)}
+        return jsonify(local=True, trusted=False, device_type=ua_type,
+                       mode=sess["mode"], view=effective_mode(body_mode, ua_type),
+                       token=issue_token(sess))
+    # Remote + not trusted yet: still tell the page what it is and which view to use (#23).
+    return jsonify(local=False, trusted=False, device_type=ua_type,
+                   mode=normalize_mode(body_mode), view=effective_mode(body_mode, ua_type))
 
 def _auth_response(ip, d, trusted_ok):
     """Build the login response: session token, plus a device key when 'remember this device' is on."""
-    payload = {"ok": True, "token": issue_token(), "trusted": bool(trusted_ok)}
-    resp = None
+    ua = request.headers.get('User-Agent', '')
+    dtype = normalize_device_type(d.get("device_type")) or detect_device_type(ua)
+    mode = normalize_mode(d.get("mode"))
+    dev, raw = None, None
     if trusted_ok and settings.get("trust_devices", True) and not d.get("device_key"):
-        raw = trust_device(d.get("device_name"), request.headers.get('User-Agent', ''))
+        raw = trust_device(d.get("device_name"), ua, dtype, mode)
         dev = trusted_device_from_key(raw)
+    payload = {"ok": True, "token": issue_token(dev or {"id": None, "name": d.get("device_name"),
+                                                          "type": dtype, "mode": mode}),
+               "trusted": bool(trusted_ok), "device_type": dtype, "mode": mode,
+               "view": effective_mode(mode, dtype)}
+    if dev:
         payload["device_key"] = raw
-        payload["device_id"] = dev.get("id") if dev else None
-        payload["device_name"] = dev.get("name") if dev else None
-        resp = jsonify(payload)
+        payload["device_id"] = dev.get("id")
+        payload["device_name"] = dev.get("name")
+        payload["device_type"] = dev.get("type") or dtype
+        payload["mode"] = dev.get("mode") or mode
+        payload["view"] = effective_mode(payload["mode"], payload["device_type"])
+    touch_device(ip, payload.get("device_id"), payload.get("device_name") or d.get("device_name"), dtype, mode)
+    resp = jsonify(payload)
+    if raw:
         set_device_cookie(resp, raw)
-        log.info("Trusted device added: %s", payload.get("device_name"))
-    return resp or jsonify(payload)
+        log.info("Trusted device added: %s (%s, %s view)", payload.get("device_name"),
+                 payload["device_type"], payload["view"])
+    return resp
 
 @app.route("/api/pin", methods=["POST"])
 def api_pin():
@@ -1661,20 +2044,21 @@ def api_pin():
         mark_trusted_seen(dev, ip)
         record_pin_success(ip)
         log.info("Trusted device login: %s from %s", dev.get("name"), ip)
-        return jsonify(ok=True, token=issue_token(), trusted=True,
-                       device_name=dev.get("name"), device_id=dev.get("id"))
+        dtype = dev.get("type") or detect_device_type(request.headers.get('User-Agent', ''))
+        mode = dev.get("mode") or "auto"
+        return jsonify(ok=True, token=issue_token(dev), trusted=True,
+                       device_name=dev.get("name"), device_id=dev.get("id"),
+                       device_type=dtype, mode=mode, view=effective_mode(mode, dtype))
     if pin_rate_limited(ip):
         log.warning("PIN rate-limited for %s", ip)
         return jsonify(ok=False, error="Too many attempts. Try again in a minute."), 429
     # 2) Local auto-connect still issues a token (no PIN needed on your own Wi-Fi/hotspot).
     if is_local_client() and settings.get("allow_local", True):
-        touch_device(ip)
         record_pin_success(ip)
         return _auth_response(ip, d, d.get("remember", True))
     # 3) PIN (remote users).
     if settings.get("allow_remote", True) and hmac.compare_digest(str(d.get("pin", "")).encode('utf-8'),
                                                                  str(PIN).encode('utf-8')):
-        touch_device(ip)
         record_pin_success(ip)
         log.info("PIN auth success from %s", ip)
         return _auth_response(ip, d, d.get("remember", True))
@@ -1719,10 +2103,45 @@ def api_trust():
 @app.route("/api/devices")
 @require_auth
 def api_devices():
-    prune_devices()
-    with device_lock:
-        n = len(connected_devices)
-    return jsonify(count=n, status=connection_status, trusted=len(_trusted_list()))
+    """Every device connected right now — a phone and a tablet can be on at the same time (#23)."""
+    items = connected_device_list()
+    return jsonify(count=len(items), status=connection_status, trusted=len(_trusted_list()),
+                   devices=items)
+
+@app.route("/api/device", methods=["GET", "POST"])
+@require_auth
+def api_device():
+    """
+    This device's own preferences (#23): what it is (phone/tablet/desktop) and which view
+    it wants (auto/phone/tablet). Stored on the trusted-device record when there is one.
+    """
+    d = get_json_safe() if request.method == "POST" else {}
+    ip = request.remote_addr or 'unknown'
+    sess = current_session() or {}
+    dev = trusted_device_from_key(request_device_key(d))
+    if dev is None and sess.get("device_id"):
+        dev = find_trusted_device(sess.get("device_id"))
+    ua = request.headers.get('User-Agent', '')
+    dtype_in, mode_in = d.get("device_type"), d.get("mode")
+    if request.method == "POST":
+        dtype = normalize_device_type(dtype_in) or (dev.get("type") if dev else "") or detect_device_type(ua)
+        mode = normalize_mode(mode_in)
+        if dev:
+            set_trusted_device_prefs(dev.get("id"), dtype, mode)
+        # remember it on the session too, so the connected-devices list stays right
+        sess["device_id"] = (dev or {}).get("id") or sess.get("device_id")
+        sess["name"] = (dev or {}).get("name") or d.get("device_name") or sess.get("name")
+        sess["type"], sess["mode"] = dtype, mode
+        touch_device(ip, sess.get("device_id") or ("s:" + get_auth_token()[:8]),
+                     sess.get("name"), dtype, mode)
+        log.info("Device prefs: %s (%s) -> %s view", (dev or {}).get("name") or ip, dtype, effective_mode(mode, dtype))
+        return jsonify(ok=True, device_type=dtype, mode=mode, view=effective_mode(mode, dtype),
+                       device_id=(dev or {}).get("id"), name=(dev or {}).get("name"))
+    dtype = normalize_device_type(request.args.get("device_type")) or (dev.get("type") if dev else "") or detect_device_type(ua)
+    mode = (dev.get("mode") if dev else None) or normalize_mode(request.args.get("mode"))
+    return jsonify(ok=True, device_type=dtype, mode=mode, view=effective_mode(mode, dtype),
+                   device_id=(dev or {}).get("id"), name=(dev or {}).get("name"),
+                   resolutions=list(RES_MAP.keys()))
 
 @app.route("/api/history")
 @require_auth
@@ -1927,7 +2346,17 @@ def api_scroll():
 @app.route("/api/screen")
 @require_auth
 def api_screen():
-    return jsonify(img=cap_screen())
+    """Optional ?res=720p&monitor=1 — per-device quality, never changes global settings (#23)."""
+    res = request.args.get("res")
+    mon = request.args.get("monitor")
+    if res is not None and res not in RES_MAP:
+        res = None
+    if mon is not None:
+        try:
+            mon = int(mon)
+        except (TypeError, ValueError):
+            mon = None
+    return jsonify(img=cap_screen(res, mon))
 
 @app.route("/api/update", methods=["POST"])
 @require_auth
