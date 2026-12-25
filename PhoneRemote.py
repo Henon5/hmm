@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.11"
+VERSION = "6.12"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -129,8 +129,14 @@ def ensure_admin():
         import ctypes
         if not ctypes.windll.shell32.IsUserAnAdmin():
             log.info("Not admin; requesting elevation.")
-            ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(sys.argv), None, 1)
-            sys.exit(0)
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(sys.argv), None, 1)
+            if rc and int(rc) > 32:
+                sys.exit(0)   # elevated copy is starting
+            # Declined/failed elevation used to make the app silently vanish (#33).
+            log.error("Administrator request was declined (rc=%s). Continuing without admin: "
+                      "the Windows Firewall rule may fail, which can block tablets on public "
+                      "Wi-Fi while hotspot still works. To fix: quit Phone Remote, right-click "
+                      "PhoneRemote.exe -> Run as administrator, and click Yes.", rc)
     except SystemExit:
         raise
     except Exception:
@@ -149,7 +155,11 @@ def add_firewall_rule(port=5000):
                             f'localport={port}', 'profile=any'],
                            capture_output=True, creationflags=0x08000000)
         if r.returncode != 0:
-            log.warning("Firewall rule add returned %s: %s", r.returncode, r.stderr.decode(errors="ignore")[:300])
+            log.error("Could not add the Windows Firewall rule (rc=%s: %s). Tablets may then "
+                      "work on a hotspot but be blocked on public Wi-Fi. Fix: quit Phone Remote, "
+                      "right-click PhoneRemote.exe -> Run as administrator once, click Yes to the "
+                      "prompt, then start it normally from then on.", r.returncode,
+                      r.stderr.decode(errors="ignore")[:300])
         else:
             log.info("Firewall rule added for port %s (all profiles).", port)
     except Exception:
@@ -220,6 +230,7 @@ SRES = (1920, 1080)
 ICON_BYTES = None
 SERVER_IP = '127.0.0.1'
 SERVER_IPS = ['127.0.0.1']
+SERVER_PORT = 5000   # set from --port in main(); used by the Settings QR code (#33)
 # device id -> {"ip","name","type","mode","last_seen"} — many devices can be connected at once (#23)
 connected_devices = {}
 device_lock = threading.Lock()
@@ -324,6 +335,19 @@ def get_ip():
     """Primary IP (default-route interface). Kept for backward compat."""
     ips = get_all_ips()
     return ips[0] if ips else '127.0.0.1'
+
+def running_version(port):
+    """Version of a Phone Remote already answering on this port, else None (#33).
+
+    Two copies on the Desktop used to fight over port 5000 and both die silently.
+    Now the second copy detects the first and explains itself."""
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{int(port)}/api/version', timeout=1) as r:
+            d = json.loads(r.read().decode('utf-8', 'replace'))
+        v = d.get('version') if isinstance(d, dict) else None
+        return str(v) if v else None
+    except Exception:
+        return None
 
 def _normalize_ip(ip):
     """Strip IPv4-mapped IPv6 prefix (::ffff:192.168.1.1 -> 192.168.1.1)."""
@@ -3671,7 +3695,7 @@ def api_settings():
         try:
             import qrcode
             qr = qrcode.QRCode(box_size=6, border=2)
-            qr.add_data(f"http://{SERVER_IP}:5000")
+            qr.add_data(f"http://{SERVER_IP}:{SERVER_PORT}")
             qr.make(fit=True)
             buf = io.BytesIO()
             qr.make_image(fill_color="black", back_color="white").save(buf, format='PNG')
@@ -4360,7 +4384,7 @@ def run_cli_command(args):
     return False
 
 def main():
-    global SERVER_IP, SERVER_IPS, PIN
+    global SERVER_IP, SERVER_IPS, SERVER_PORT, PIN
     args = parse_args()
     if run_cli_command(args):
         return
@@ -4376,10 +4400,22 @@ def main():
     if settings.get("auto_start"):
         set_auto_start(True)
 
+    SERVER_PORT = args.port
     SERVER_IPS = get_all_ips()
     SERVER_IP = SERVER_IPS[0] if SERVER_IPS else '127.0.0.1'
     urls = [f"http://{ip}:{args.port}" for ip in SERVER_IPS]
     log.info("Phone Remote v%s starting. URLs: %s", VERSION, urls)
+
+    already = running_version(args.port)
+    if already:
+        msg = ("Phone Remote v%s is ALREADY running on port %s. Two copies cannot share "
+               "one port, so this copy will not start. Fix: right-click the running "
+               "copy's tray icon (near the clock) -> Quit, delete/ignore any extra "
+               "PhoneRemote.exe copies so only ONE remains, then start this one (v%s)."
+               % (already, args.port, VERSION))
+        log.error(msg)
+        print(msg)
+        return
 
     threading.Thread(target=monitor_connection, daemon=True).start()
     threading.Thread(target=run_share_hotkey, daemon=True).start()
@@ -4402,7 +4438,7 @@ def main():
 
     root = tk.Tk()
     root.title(f"Phone Remote v{VERSION}")
-    root.geometry("440x520")
+    root.geometry("440x700")
     root.configure(bg='#111')
     root.resizable(False, False)
     try:
@@ -4438,6 +4474,30 @@ def main():
             return _copy
         tk.Button(row, text="Copy", font=("Arial", 9, "bold"), bg='#00ff88', fg='#000', relief='flat', padx=8, pady=4,
                   command=make_copy(url)).pack(side='left', padx=2)
+    # QR codes (#33): scan with the tablet camera instead of typing the http address
+    # every time the network/IP changes. One per address (max 2) — the label under each
+    # QR shows which network's address it is (hotspot vs Wi-Fi router).
+    if HAS_QR and urls:
+        try:
+            import qrcode as _qr
+            tk.Label(root, text="📷 Scan with tablet camera — no typing!", font=("Arial", 11, "bold"), bg='#111', fg='#00ff88').pack(pady=(10, 2))
+            qrow = tk.Frame(root, bg='#111')
+            qrow.pack(pady=2)
+            root._qr_imgs = []
+            for url in urls[:2]:
+                cell = tk.Frame(qrow, bg='#111')
+                cell.pack(side='left', padx=12)
+                qr = _qr.QRCode(box_size=4, border=2)
+                qr.add_data(url)
+                qr.make(fit=True)
+                buf = io.BytesIO()
+                qr.make_image(fill_color="black", back_color="white").save(buf, format='PNG')
+                img = tk.PhotoImage(data=buf.getvalue())
+                root._qr_imgs.append(img)   # keep a reference or Tk garbage-collects it
+                tk.Label(cell, image=img, bg='#111').pack()
+                tk.Label(cell, text=url, font=("Arial", 8), bg='#111', fg='#888').pack(pady=(2, 0))
+        except Exception:
+            log.exception("Tray QR display failed (the addresses above still work)")
     tk.Label(root, text="✅ iPhone  ✅ Android  ✅ iPad  ✅ Tablets  ✅ Any browser", font=("Arial", 9), bg='#111', fg='#666').pack(pady=2)
     sl = tk.Label(root, text="🟢 Starting...", font=("Arial", 9), bg='#111', fg='#30d158')
     sl.pack(pady=2)
