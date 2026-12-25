@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.11 — 2026-12-25
+
+### Smoother picture, clearer mouse, steadier keyboard (#32)
+- **Less lag:** tablet frame gap cut from 120ms to 30ms. The onload-gated sequential loop (v6.9) already guarantees frames never overlap, so the old pause was pure added delay. On slow Wi-Fi the loop still waits for each frame — use **Smooth** quality there.
+- **Mouse is actually visible:** the drawn PC cursor grows from 18px to 26px with a thicker outline and stronger shadow, so it no longer vanishes on white web pages.
+- **Keyboard stays connected:** the invisible focus catcher sits at the screen edge (not 9999px off-screen), is no longer `aria-hidden`, and the page refocuses it after pointer-up/touch-end as well as pointer-down. Typing with a physical/Bluetooth keyboard needs no box and no click first (the on-screen touch keyboard, by Android design, only appears for real text fields — tablet view deliberately has none).
+- Honest limit unchanged: the mirror is sequential JPEG frames, so there is **no audio track** and motion is a slideshow-smooth stream, not a true video. Smooth quality keeps it steady on weak Wi-Fi.
+
+
 ## 6.10 — 2026-12-25
 
 ### See the moment a device connects (#31)

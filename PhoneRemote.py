@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.10"
+VERSION = "6.11"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -1982,8 +1982,8 @@ body.mode-tablet.gear-show #tabletGear{opacity:1;pointer-events:auto}
 #directDot.on{background:#00ff88}
 /* the PC's real mouse pointer, drawn on top of the mirror so every device can see it (#26) */
 #cursorLayer{position:absolute;inset:0;pointer-events:none;z-index:4}
-#pcCursor{position:absolute;width:18px;height:18px;transform:translate(-2px,-2px);display:none;
-  filter:drop-shadow(0 0 2px #000)}
+#pcCursor{position:absolute;width:26px;height:26px;transform:translate(-3px,-3px);display:none;
+  filter:drop-shadow(0 0 3px #000) drop-shadow(0 0 7px rgba(0,0,0,.85))}
 #pcCursor svg{display:block}
 #pcCursor.off{opacity:.35}
 #mouseBar{display:none}
@@ -1996,7 +1996,7 @@ body.mode-tablet.gear-show #tabletGear{opacity:1;pointer-events:auto}
 body.ball-on #mouseBall{display:block}
 /* Invisible focus target so Android delivers keystrokes to the page (#28).
    It is NOT an <input>: no on-screen keyboard ever appears, and there is nothing to click. */
-#keyCatcher{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;
+#keyCatcher{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;
   border:none;outline:none;background:transparent;font-size:16px;color:transparent;
   overflow:hidden;pointer-events:none}
 #ballCore{position:absolute;left:50%;top:50%;width:30px;height:30px;margin:-15px 0 0 -15px;
@@ -2058,7 +2058,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <!-- THE MOUSE BALL (#27): one mouse for the tablet and the PC at the same time.
      Drag the ball = move the PC mouse. Tap it = click. Double-tap = double click.
      Hold it = right click. Two fingers = scroll. Drag the green grip = move the ball. -->
-<div id="keyCatcher" tabindex="-1" aria-hidden="true"></div>
+<div id="keyCatcher" tabindex="-1"></div>
 
 <div id="mouseBall" role="button" aria-label="Mouse ball: drag to move the PC mouse, tap to click">
 <div id="ballGrip" aria-label="Move the ball">✥</div>
@@ -2074,7 +2074,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <button id="mFull" onclick="goFull()" aria-label="Fullscreen">⛶ Full</button>
 <div id="mTap">👆 Tap to click · Drag to move</div>
 <img id="sImg" src="" alt="PC screen mirror">
-<div id="cursorLayer"><div id="pcCursor"><svg width="18" height="18" viewBox="0 0 18 18"><path d="M2 1 L2 14 L5.5 10.8 L8 16 L10.4 15 L8 9.8 L13 9.6 Z" fill="#fff" stroke="#000" stroke-width="1"/></svg></div></div>
+<div id="cursorLayer"><div id="pcCursor"><svg width="26" height="26" viewBox="0 0 18 18"><path d="M2 1 L2 14 L5.5 10.8 L8 16 L10.4 15 L8 9.8 L13 9.6 Z" fill="#fff" stroke="#000" stroke-width="1.6"/></svg></div></div>
 <div id="noS">Screen loading...</div>
 <div id="tapRipple"></div>
 </div>
@@ -2444,6 +2444,8 @@ function focusKeys(){
     if(k&&k.focus){try{k.focus({preventScroll:true})}catch(err){try{k.focus()}catch(e2){}}}
 }
 document.addEventListener('pointerdown',()=>{setTimeout(focusKeys,0)},true);
+document.addEventListener('pointerup',()=>{setTimeout(focusKeys,0)},true);   // refocus after every tap (#32)
+document.addEventListener('touchend',()=>{setTimeout(focusKeys,0)},true);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)setTimeout(focusKeys,50)});
 window.addEventListener('focus',()=>setTimeout(focusKeys,50));
 setTimeout(focusKeys,300);
@@ -3126,7 +3128,7 @@ setTimeout(checkPageVersion,1500);
 // A fixed timer let slow Wi-Fi pile requests on top of each other, so frames arrived
 // out of order and the picture flickered. This can never overlap.
 let scrBusy=false, scrTimer=null, scrGen=0, scrSeq=0;
-function frameGap(){return viewKind==='tablet'?120:350}
+function frameGap(){return viewKind==='tablet'?30:350}   // tight: onload gate already prevents overlap (#32)
 function restartScreenLoop(){
     scrGen++;scrSeq++;                            // drop any frame still in flight (#28, #30)
     clearInterval(scrT);scrT=null;

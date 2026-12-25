@@ -1637,3 +1637,23 @@ def test_device_first_contact_is_logged_once(caplog):
     hits = [r.message for r in caplog.records if "Device connected" in r.message]
     assert hits == ["Device connected: My Tablet from 172.20.10.9 (tablet)"]
     pr.connected_devices.clear()
+
+
+def test_cursor_is_big_and_high_contrast(client):
+    """An 18px white arrow disappears on white web pages — the PC mouse must be obvious (#32)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "#pcCursor{position:absolute;width:26px;height:26px" in body
+    assert 'width="26" height="26"' in body
+
+def test_tablet_frame_gap_is_tight_but_still_sequential(client):
+    """120ms of dead pause was pure lag once the onload gate existed (#32)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "viewKind==='tablet'?30:350" in body
+    assert "pre.onload=()=>{" in body and "setInterval(rScr" not in body
+
+def test_key_catcher_refocuses_after_every_tap(client):
+    body = client.get("/").data.decode("utf-8")
+    assert '<div id="keyCatcher" tabindex="-1"></div>' in body
+    assert "#keyCatcher{position:fixed;left:0;" in body
+    assert "document.addEventListener('pointerup'" in body
+    assert "document.addEventListener('touchend'" in body
