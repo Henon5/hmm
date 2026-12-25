@@ -51,6 +51,8 @@ Detection uses the User-Agent **and** the device's real capabilities (touch poin
 
 **There is no text box in tablet view, ever.** You do not click a box and you do not press Send — you simply type, and it goes straight to the PC. Settings opens as an overlay showing *only* Settings, so the phone's keyboard tab and its button grids can never appear.
 
+**The desktop picture fills the whole screen.** No hint bars, no labels, no status line — the ⚙ button fades out of the way and comes back when you tap the bottom-right corner. **Tap anywhere on the picture to click there**, hold to right-click, drag to move the mouse.
+
 Tablet mode is deliberately almost empty. The screen fills the tablet, and **there are no buttons, no text box and no Send button** - because you have a keyboard.
 
 **Just type.** The keystrokes go directly to the PC, wherever the PC's cursor and focus happen to be - exactly as if the tablet's keyboard were plugged into the computer. There is no box to click first and nothing to submit. Letters are sent in small batches, Enter/Tab/arrows/Esc/F-keys are sent as real key presses, and Ctrl/Alt/Win combinations work. Typing in the app's own Settings boxes is never intercepted. Your clipboard is never touched.
@@ -97,6 +99,21 @@ Settings -> **Share between the PC and this device**: send any link or text, or 
 - **PC -> tablet:** Settings -> **Get files from the PC** — browse the PC's home folder and tap *Save* on any file, or *Send* to offer it to all your devices for a one-tap download.
 
 Security: the browser can only reach files inside your own home folder — `..`, absolute paths, drive letters and symlinks pointing outside are refused — every request needs the session token, filenames are sanitised and transfers are capped at 200 MB.
+
+## The mouse ball — one mouse for the tablet and the PC at the same time
+
+A **mouse ball** floats on the tablet's screen. It moves the **same PC mouse your PC's own mouse moves** — there is nothing to switch on, and both work together. When the PC's real mouse moves, the ball **flashes yellow**, so you can see them working at the same time.
+
+| Do this | Happens |
+|---|---|
+| Drag the ball | Moves the PC mouse |
+| Tap the ball | Click |
+| Double-tap the ball | Double click |
+| Hold the ball (or press **R**) | Right click |
+| Two fingers on the ball | Scroll |
+| Drag the green **✥** grip | Move the ball out of the way |
+
+You can also just **tap the screen itself** to click exactly there, and **drag on the screen** to move the mouse. ⚙️ Settings → **The mouse ball** turns it on or off and sets its speed (*Slow / Normal / Fast*).
 
 ## Sharing the mouse between the PC and the tablet
 
@@ -271,4 +288,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-148 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+162 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

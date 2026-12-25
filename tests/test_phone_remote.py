@@ -1,3 +1,4 @@
+import re
 """Tests for Phone Remote v6.0 (#15). Run: python -m pytest tests/ -v"""
 import io
 import os
@@ -187,12 +188,33 @@ def test_update_syntax_error(client, tmp_path, monkeypatch):
     assert r.get_json()["ok"] is False
     assert "Syntax" in r.get_json()["msg"]
 
-def test_click_move_scroll_endpoints(client):
+def test_click_move_scroll_endpoints(client, monkeypatch):
+    """With a working input driver the control routes succeed (#27)."""
+    class FakeMouse:
+        position = (10, 10)
+        def click(self, b, n=1): pass
+    monkeypatch.setattr(pr, "mouse", FakeMouse(), raising=False)
+    monkeypatch.setattr(pr, "SRES", (1920, 1080), raising=False)
     tok = pr.issue_token()
     h = {"X-Auth-Token": tok}
     assert client.post("/api/click", json={"button": "left"}, headers=h).status_code == 200
     assert client.post("/api/move", json={"dx": 1, "dy": 1}, headers=h).status_code == 200
     assert client.post("/api/scroll", json={"dy": 3}, headers=h).status_code == 200
+
+def test_click_says_so_when_the_pc_cannot_be_controlled(client, monkeypatch):
+    """Never claim a click landed when the PC has no input driver (#27)."""
+    monkeypatch.setattr(pr, "mouse", None, raising=False)
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.post("/api/click", json={"button": "left"}, headers=h)
+    assert r.status_code == 503
+    assert "pynput" in r.get_json()["error"]
+    r = client.post("/api/move", json={"dx": 1, "dy": 1}, headers=h)
+    assert r.status_code == 503
+
+def test_page_warns_when_the_pc_cannot_be_controlled(client):
+    body = client.get("/").data.decode("utf-8")
+    assert 'id="pcWarn"' in body
+    assert "showPcWarning" in body and "hidePcWarning" in body
 
 def test_malformed_json_no_500(client):
     tok = pr.issue_token()
@@ -1183,3 +1205,99 @@ def test_page_has_device_chooser_and_stale_guard(client):
     assert "Use this device as:" in body and 'data-mode="tablet"' in body
     assert "checkPageVersion" in body and 'PAGE_VERSION="' + pr.VERSION + '"' in body
     assert "Keyboard found" in body
+
+
+# ================================================================ v6.6 #27 tap-to-click fix, full screen, mouse ball
+def test_tablet_screen_is_really_full_screen(client):
+    """In v6.3 the desktop picture sat in a 58% column and the rest of the screen was dead (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet #mir{position:fixed;left:0;top:0;width:100vw;height:100vh" in body
+    assert "body.mode-tablet #sImg{width:100%;height:100%;object-fit:contain" in body
+    assert "body.mode-tablet .splitWrap{display:block}" in body
+    assert "body.mode-tablet .splitLeft,body.mode-tablet .splitRight{flex:none" in body
+
+def test_no_lower_clutter_in_tablet_view(client):
+    """The hint bars, labels and status line must not appear on a full-screen tablet (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    for sel in ["#tabletHint", "#mouseBar", "#st", "#mLbl", "#mFps", "#mTap"]:
+        assert sel in body
+    assert ("body.mode-tablet #mFull,body.mode-tablet #mLbl,body.mode-tablet #mTap," in body
+            and "body.mode-tablet #tabletHint,body.mode-tablet #mouseBar,body.mode-tablet #st," in body)
+
+def test_gear_button_fades_away(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet.gear-show #tabletGear{opacity:1" in body
+    assert "function flashGear()" in body
+
+def test_tap_ripple_is_visible_in_tablet_view(client):
+    """A tap must show that the click landed (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet #tapRipple{display:block!important}" in body
+
+def test_tap_always_clicks(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "function tapClick(clientX, clientY)" in body
+    assert "if(!moved&&!held&&dt<800)" in body
+    assert "button:'right'" in body          # press and hold = right click
+    assert "lastPointerUpT" in body         # no double-fire from the touch fallback
+
+def test_tablet_hides_all_phone_panels(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet #ctrl{display:none}" in body
+    assert "body.mode-tablet.settings-open .tabs .tab{display:none!important}" in body
+    assert "body.mode-tablet.settings-open .tabs .tab.setTab{display:block!important" in body
+
+def test_gear_and_share_banner_are_outside_the_hidden_panel(client):
+    """Hiding #ctrl must not take the Settings button or the share banner with it (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    i = body.index('<div id="ctrl">')
+    depth = 0
+    j = i
+    for m in re.finditer(r'<div\b|</div>', body[i:]):
+        depth += -1 if m.group(0) == "</div>" else 1
+        if depth == 0:
+            j = i + m.end()
+            break
+    ctrl = body[i:j]
+    assert 'id="tabletGear"' not in ctrl
+    assert 'id="shareBanner"' not in ctrl
+    assert 'id="mouseBall"' not in ctrl
+    assert 'id="tab-kb"' in ctrl
+
+def test_mouse_ball_is_present_and_drives_the_pc(client):
+    body = client.get("/").data.decode("utf-8")
+    for n in ["mouseBall", "ballCore", "ballGrip", "ballBtn"]:
+        assert 'id="%s"' % n in body
+    assert "function setBall(on)" in body
+    assert "BALL_GAIN" in body
+    assert "holdFired" in body                       # hold = right click
+    assert "clickPc('double')" in body              # double tap = double click
+    assert "clickPc('right')" in body               # R button / hold
+    assert "P('/api/move'" in body                  # dragging the ball moves the PC mouse
+
+def test_mouse_ball_works_in_both_views(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.ball-on #mouseBall{display:block}" in body
+    assert "ballOn&&ok" in body
+
+def test_pc_mouse_and_ball_work_at_the_same_time(client):
+    """The ball flashes when the PC's own mouse moves — one cursor, two controllers (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "pc-moved" in body and "lastPcCursor" in body
+    assert "b.classList.add('pc-moved')" in body
+
+def test_mouse_ball_settings_are_writable_on_old_settings_files(client, monkeypatch):
+    """An upgraded install has no mouse_ball key in its settings file yet (#27)."""
+    monkeypatch.setattr(pr, "settings", {"pin": "x"})
+    monkeypatch.setattr(pr, "save_settings", lambda s: None)
+    c = pr.app.test_client()
+    h = {"X-Auth-Token": pr.issue_token()}
+    assert c.post("/api/setting", json={"key": "mouse_ball", "value": False}, headers=h).status_code == 200
+    assert pr.settings["mouse_ball"] is False
+    assert c.post("/api/setting", json={"key": "ball_speed", "value": "fast"}, headers=h).status_code == 200
+    assert pr.settings["ball_speed"] == "fast"
+    assert c.post("/api/setting", json={"key": "ball_speed", "value": "warp"}, headers=h).status_code == 400
+
+def test_mouse_ball_defaults_on(monkeypatch):
+    assert pr.DEFAULT_SETTINGS["mouse_ball"] is True
+    assert pr.DEFAULT_SETTINGS["ball_speed"] == "normal"
