@@ -1763,3 +1763,26 @@ def test_v615_performance_source_guards():
     assert "pendDx" in src and "moveFlush" in src
     assert "#pcCursor{position:absolute;width:20px;height:20px" in src
     assert 'id="monBtns"' in src and "mons.length>1?'flex':'none'" in src
+
+
+def test_firewall_rule_exists_parsing(monkeypatch):
+    """netsh output parsing for the tray-window firewall status (#36)."""
+    monkeypatch.setattr(pr.sys, "platform", "win32")
+    class R1: stdout = b"Rule Name: PhoneRemote\r\nEnabled: Yes"
+    monkeypatch.setattr(pr.subprocess, "run", lambda *a, **k: R1())
+    assert pr.firewall_rule_exists() is True
+    class R2: stdout = b"No rules match the specified criteria."
+    monkeypatch.setattr(pr.subprocess, "run", lambda *a, **k: R2())
+    assert pr.firewall_rule_exists() is False
+
+
+def test_frame_fresh_allows_25fps():
+    assert pr.FRAME_FRESH == 0.04
+
+
+def test_conn_overlay_and_black_backing_present(client):
+    """Unreachable PC shows a checklist panel; mirror has a black backing (#36)."""
+    body = client.get("/").data.decode("utf-8")
+    assert 'id="connOverlay"' in body and "Can't reach the PC" in body and "Mobile data OFF" in body
+    assert "#sImg{width:100%;display:block;background:#000" in body
+    assert "scrFail++" in body and "scrFail>=3" in body
