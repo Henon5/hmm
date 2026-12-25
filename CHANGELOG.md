@@ -1,5 +1,32 @@
 # Changelog
 
+## 6.1 — 2026-12-25
+
+### Trusted-device auto-login (#21)
+- Tick **“Remember this device”** when you enter the PIN and that device never asks again — every tab, every browser restart, every PC restart, and from any network.
+- 256-bit random device key stored in the browser (`localStorage`) **and** in an HttpOnly 1-year cookie (`pcr_device`), so the installed home-screen app and new tabs log in by themselves.
+- Only the **SHA-256 hash** of each key is stored on the PC (in `PhoneRemote_settings.json`) with constant-time comparison — the settings file can never be used to impersonate a device.
+- New **⚙️ Settings → Trusted Devices** panel: list every device with last-seen time, rename, revoke one, or revoke all. “Trust this device” / “Forget this device” buttons.
+- New `trust_devices` setting to switch auto-login off instantly (kills all device keys).
+- New `/api/trust` (list/add/rename/revoke/revokeall); `/api/pin` and `/api/checklocal` accept a device key/cookie.
+- Session tokens are now kept in `localStorage` (not just `sessionStorage`), so trusted devices survive closing the browser.
+- CLI: `--list-devices`, `--forget-device <id>|all`.
+- `--pin` comparison now constant-time (`hmac.compare_digest`).
+
+### One-click updates + downloadable EXE (#22)
+- **⚙️ Settings → Update System** now checks GitHub for a newer version, shows installed vs latest, and updates in one tap (`/api/update/check`, `/api/update/github`) — download, syntax-check, timestamped backup, install, restart.
+- **Download EXE** button fetches the prebuilt `PhoneRemote.exe` from the latest GitHub release (`/api/update/download-exe`). Running as an EXE, it can swap the new build in place and relaunch.
+- Update source is configurable (`update_repo`, default `Henon5/hmm`); HTTPS-only downloads with size caps and a `VERSION` sanity check before anything is installed.
+- CLI: `--check-update`, `--update`. `GetUpdate.bat` now pulls from GitHub and rebuilds the EXE for you.
+- New `.github/workflows/build-exe.yml`: builds `PhoneRemote.exe` on GitHub's Windows runners on every push, and attaches it to the Release when you push a `v*` tag.
+- New `VERSION` file (source of truth for update checks).
+- Manual paste-an-update is still available, now under *Advanced*.
+
+### Reliability
+- Settings/history/log paths can be overridden (`PHONEREMOTE_SETTINGS_FILE`, …) — the test suite uses this so it can never write to your real settings.
+- In-app restart after an update is now a real restart (detached helper) instead of relying on a fragile batch file.
+- Test suite grown to 73 tests (trusted-device auth, hashing, revocation, updater guards, end-to-end update flow).
+
 ## 6.0 — 2026-12-25
 
 ### Connectivity

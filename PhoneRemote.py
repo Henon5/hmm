@@ -40,23 +40,31 @@ import ipaddress
 import secrets
 import logging
 import shutil
+import hashlib
+import hmac
+import re
+import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.0"
+VERSION = "6.1"
+GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
-SETTINGS_FILE = os.path.join(APP_DIR, "PhoneRemote_settings.json")
-HISTORY_FILE = os.path.join(APP_DIR, "PhoneRemote_history.txt")
-LOG_FILE = os.path.join(APP_DIR, "PhoneRemote.log")
+# Paths can be overridden via env (used by the test suite so it never touches real settings).
+SETTINGS_FILE = os.environ.get("PHONEREMOTE_SETTINGS_FILE") or os.path.join(APP_DIR, "PhoneRemote_settings.json")
+HISTORY_FILE = os.environ.get("PHONEREMOTE_HISTORY_FILE") or os.path.join(APP_DIR, "PhoneRemote_history.txt")
+LOG_FILE = os.environ.get("PHONEREMOTE_LOG_FILE") or os.path.join(APP_DIR, "PhoneRemote.log")
 MAX_UPDATE_BYTES = 500 * 1024  # 500 KB cap for /api/update
 TOKEN_TTL_SECONDS = 12 * 60 * 60  # 12h session tokens
 PIN_MAX_ATTEMPTS = 5
 PIN_LOCKOUT_SECONDS = 60
+DEVICE_COOKIE = "pcr_device"  # long-lived "trusted device" login (#21)
 
 DEFAULT_SETTINGS = {
     "auto_start": True, "auto_connect": True, "background_mode": True,
     "allow_remote": True, "allow_local": True, "screen_mirror": True,
-    "save_history": True, "pin": "", "resolution": "480p", "monitor": 1,
+    "save_history": True, "trust_devices": True, "pin": "", "resolution": "480p",
+    "monitor": 1, "update_repo": GITHUB_REPO,
 }
 
 # ---------------------------------------------------------------- logging (#10)
@@ -458,6 +466,340 @@ def get_json_safe():
     except Exception:
         return {}
 
+# ---------------------------------------------------------------- trusted devices (#21)
+def hash_device_key(raw):
+    """Only the SHA-256 of a device key is ever stored (never the key itself)."""
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+def _trusted_list():
+    devices = settings.get("trusted_devices")
+    return devices if isinstance(devices, list) else []
+
+def clean_device_name(name):
+    """Strip control chars, collapse whitespace, cap length."""
+    name = re.sub(r'[\x00-\x1f\x7f]', ' ', str(name or ''))
+    return re.sub(r'\s+', ' ', name).strip()[:40]
+
+def device_label(ua):
+    """Friendly default name from a browser User-Agent."""
+    ua = ua or ''
+    kind = 'Device'
+    if ua:
+        kind = 'Browser'
+        if 'iPad' in ua or 'Tablet' in ua:
+            kind = 'iPad' if 'iPad' in ua else 'Tablet'
+        elif re.search(r'iPhone|Mobile|Android.+Mobile', ua):
+            kind = 'Phone'
+    if 'Edg' in ua:
+        br = 'Edge'
+    elif 'Firefox' in ua or 'FxiOS' in ua:
+        br = 'Firefox'
+    elif 'Chrome' in ua or 'CriOS' in ua:
+        br = 'Chrome'
+    elif 'Safari' in ua:
+        br = 'Safari'
+    else:
+        br = ''
+    return clean_device_name(f"{kind} · {br}".strip(' ·')) or 'Device'
+
+def trust_device(name, ua=''):
+    """Register this browser as trusted. Returns the raw device key (shown once, to that browser)."""
+    raw = secrets.token_urlsafe(32)
+    now = time.time()
+    settings["trusted_devices"] = _trusted_list() + [{
+        "id": secrets.token_hex(6), "hash": hash_device_key(raw),
+        "name": clean_device_name(name) or device_label(ua),
+        "created": now, "last_seen": now,
+    }]
+    save_settings(settings)
+    return raw
+
+def trusted_device_from_key(raw):
+    """Return the trusted-device record for a raw key (constant-time compare), else None."""
+    if not raw or not isinstance(raw, str) or len(raw) > 200:
+        return None
+    if not settings.get("trust_devices", True):
+        return None
+    h = hash_device_key(raw)
+    for d in _trusted_list():
+        stored = d.get("hash", "")
+        if isinstance(stored, str) and hmac.compare_digest(stored, h):
+            return d
+    return None
+
+def find_trusted_device(device_id):
+    for d in _trusted_list():
+        if d.get("id") == device_id:
+            return d
+    return None
+
+def revoke_trusted_device(device_id):
+    before = _trusted_list()
+    after = [d for d in before if d.get("id") != device_id]
+    if len(after) == len(before):
+        return False
+    settings["trusted_devices"] = after
+    save_settings(settings)
+    return True
+
+def rename_trusted_device(device_id, name):
+    d = find_trusted_device(device_id)
+    name = clean_device_name(name)
+    if not d or not name:
+        return False
+    d["name"] = name
+    save_settings(settings)
+    return True
+
+def revoke_all_trusted_devices():
+    settings["trusted_devices"] = []
+    save_settings(settings)
+
+def public_trusted_devices():
+    """Safe view for the UI: no hashes, ever."""
+    return [{"id": d.get("id"), "name": d.get("name", "Device"),
+             "created": d.get("created"), "last_seen": d.get("last_seen")}
+            for d in _trusted_list()]
+
+def request_device_key(body=None):
+    """Device key from the JSON body, X-Device-Key header, or the pcr_device cookie."""
+    raw = (body or {}).get("device_key") if isinstance(body, dict) else None
+    raw = raw or request.headers.get('X-Device-Key') or request.cookies.get(DEVICE_COOKIE) or ''
+    return raw if isinstance(raw, str) else ''
+
+def mark_trusted_seen(dev, ip):
+    try:
+        dev["last_seen"] = time.time()
+        save_settings(settings)
+    except Exception:
+        log.exception("mark_trusted_seen failed")
+    touch_device(ip)
+
+def set_device_cookie(resp, raw_key):
+    """1-year cookie so every tab/browser-session on this device auto-logs-in (cookie is HttpOnly)."""
+    resp.set_cookie(DEVICE_COOKIE, raw_key, max_age=365 * 24 * 3600, httponly=True,
+                    samesite='Lax', path='/')
+    return resp
+
+# ---------------------------------------------------------------- in-app updater (#22)
+VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+
+def repo_slug():
+    """'owner/name' of the GitHub repo to update from. '' disables update checks."""
+    slug = str(settings.get("update_repo") or GITHUB_REPO or "").strip().strip('/')
+    return slug if re.match(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$', slug) else ''
+
+def parse_version(text):
+    """Extract VERSION from Python source (None if absent)."""
+    m = VERSION_RE.search(text or "")
+    return m.group(1).strip() if m else None
+
+def version_tuple(v):
+    return tuple(int(p) for p in re.findall(r'\d+', str(v or ""))[:4])
+
+def is_newer_version(candidate, current=None):
+    c = version_tuple(candidate)
+    cur = version_tuple(current or VERSION)
+    return bool(c) and c > cur
+
+# Injectable so tests (and only tests) can serve fake responses without touching the network.
+_urlopen = urllib.request.urlopen
+
+def http_get(url, limit=MAX_UPDATE_BYTES, timeout=10):
+    """Download text with a hard size cap. Raises on error / oversize / bad URL."""
+    if not url.startswith("https://"):
+        raise ValueError("only https:// URLs are allowed")
+    req = urllib.request.Request(url, headers={"User-Agent": f"PhoneRemote/{VERSION}",
+                                               "Accept": "*/*", "Cache-Control": "no-cache"})
+    with _urlopen(req, timeout=timeout) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("download larger than the %d KB limit" % (limit // 1024))
+    return data.decode('utf-8', errors='replace')
+
+def raw_source_url(slug, branch='main'):
+    return f"https://raw.githubusercontent.com/{slug}/{branch}/PhoneRemote.py"
+
+def raw_main_version_url(slug, branch='main'):
+    return f"https://raw.githubusercontent.com/{slug}/{branch}/VERSION"
+
+def release_api_url(slug):
+    return f"https://api.github.com/repos/{slug}/releases/latest"
+
+def check_for_update(branch='main'):
+    """Compare the installed version with the repo's latest VERSION. Never raises."""
+    slug = repo_slug()
+    info = {"ok": False, "current": VERSION, "repo": slug, "newer": False, "latest": None,
+            "release_url": f"https://github.com/{slug}/releases/latest" if slug else None,
+            "exe_url": None, "exe_size": None}
+    if not slug:
+        info["error"] = "No update repository configured."
+        return info
+    try:
+        latest = http_get(raw_main_version_url(slug, branch), limit=256).strip().splitlines()[0][:32]
+    except Exception as e:
+        log.warning("Update check failed: %s", e)
+        info["error"] = f"Could not reach GitHub ({e}). Check the PC's internet connection."
+        return info
+    info.update(ok=True, latest=latest, branch=branch, newer=is_newer_version(latest))
+    # Release assets (the built PhoneRemote.exe) — optional, best effort.
+    try:
+        rel = json.loads(http_get(release_api_url(slug), limit=1024 * 1024))
+        info["release_name"] = rel.get("name") or rel.get("tag_name")
+        info["release_notes"] = (rel.get("body") or "")[:1500]
+        for asset in rel.get("assets") or []:
+            if str(asset.get("name", "")).lower() == "phoneremote.exe":
+                info["exe_url"] = asset.get("browser_download_url")
+                info["exe_size"] = asset.get("size")
+        if info["exe_url"]:
+            info["exe_download"] = "/api/update/download-exe"
+    except Exception:
+        log.info("No GitHub release info available (fine if you run from source).")
+    return info
+
+def validate_new_code(code):
+    """(ok, msg) — same guards as /api/update, shared with the GitHub updater."""
+    if len(code or "") < 100:
+        return False, "Code too short"
+    if len(code.encode('utf-8', errors='ignore')) > MAX_UPDATE_BYTES:
+        return False, f"Code too large (max {MAX_UPDATE_BYTES // 1024} KB)"
+    if "PhoneRemote" not in code and "VERSION" not in code:
+        return False, "Does not look like PhoneRemote.py"
+    return True, ""
+
+def apply_new_source(code):
+    """
+    Install new PhoneRemote.py source: syntax check, timestamped backup, then swap in place.
+    Returns (ok, msg). On success the caller must restart.
+    """
+    ok, msg = validate_new_code(code)
+    if not ok:
+        return False, msg
+    cur_py = os.path.join(APP_DIR, "PhoneRemote.py")
+    new_py = os.path.join(APP_DIR, "PhoneRemote_new.py")
+    try:
+        with open(new_py, 'w', encoding='utf-8') as f:
+            f.write(code)
+        try:
+            py_compile.compile(new_py, doraise=True)  # never install code that does not compile
+        except Exception as e:
+            os.remove(new_py)
+            return False, f"Syntax error in new code: {e}"
+        if os.path.exists(cur_py):
+            backup = cur_py + f".bak-{datetime.datetime.now():%Y%m%d%H%M%S}"
+            shutil.copy2(cur_py, backup)
+            log.info("Backed up current PhoneRemote.py to %s", backup)
+        os.replace(new_py, cur_py)
+        log.info("Installed new PhoneRemote.py (v%s)", parse_version(code) or '?')
+        return True, "Update applied! Restarting..."
+    except Exception as e:
+        log.exception("apply_new_source failed")
+        return False, str(e)
+
+def restart_app(delay=1.5):
+    """Start a fresh copy of this app and exit the current one (only real installs)."""
+    if os.environ.get("PHONEREMOTE_NO_ADMIN") == "1":
+        log.info("Restart skipped (PHONEREMOTE_NO_ADMIN=1).")
+        return False
+    frozen = bool(getattr(sys, 'frozen', False))
+    exe = sys.executable if frozen else os.path.abspath(__file__)
+    args = [] if frozen else sys.argv[1:]
+    try:
+        if sys.platform == "win32":
+            # Windows cannot overwrite a running .exe -> detach a helper that waits for us to exit.
+            bat = os.path.join(APP_DIR, "_auto_update.bat")
+            with open(bat, 'w', encoding='utf-8') as f:
+                f.write('@echo off\r\ntimeout /t 2 /nobreak >nul\r\n')
+                f.write('start "" "%s"%s\r\n' % (exe, (" " + " ".join('"%s"' % a for a in args)) if args else ""))
+                f.write('del "%~f0"\r\n')
+            subprocess.Popen([bat], creationflags=0x08000000, close_fds=True)
+        else:
+            subprocess.Popen([sys.executable] + ([] if frozen else [exe]) + args, close_fds=True)
+    except Exception:
+        log.exception("restart_app failed; restart the app manually.")
+        return False
+    threading.Timer(delay, lambda: os._exit(0)).start()
+    return True
+
+def apply_update_from_github(branch='main'):
+    """Download the newest PhoneRemote.py from GitHub, verify it, install it, restart. Never raises."""
+    slug = repo_slug()
+    if not slug:
+        return False, "No update repository configured."
+    if getattr(sys, 'frozen', False):
+        return False, "This copy is an EXE build — use the Download button to get the new PhoneRemote.exe."
+    try:
+        code = http_get(raw_source_url(slug, branch))
+    except Exception as e:
+        log.warning("GitHub update download failed: %s", e)
+        return False, f"Download failed ({e})."
+    new_ver = parse_version(code)
+    if not new_ver:
+        return False, "Downloaded file has no VERSION line — refusing to install."
+    if not is_newer_version(new_ver):
+        return False, f"Already up to date (v{VERSION})."
+    ok, msg = apply_new_source(code)
+    if ok:
+        log.info("Updated v%s -> v%s from GitHub.", VERSION, new_ver)
+        return True, f"Updated to v{new_ver}! Restarting..."
+    return False, msg
+
+def download_release_exe(dest_dir=None):
+    """Fetch PhoneRemote.exe from the latest GitHub release. Returns (ok, msg, path)."""
+    slug = repo_slug()
+    if not slug:
+        return False, "No update repository configured.", None
+    info = check_for_update()
+    if not info.get("exe_url"):
+        return False, "The latest release has no PhoneRemote.exe asset yet.", None
+    url = info["exe_url"]
+    target = os.path.join(dest_dir or APP_DIR, "PhoneRemote_new.exe")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"PhoneRemote/{VERSION}"})
+        total = 0
+        with _urlopen(req, timeout=30) as r, open(target, 'wb') as f:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 80 * 1024 * 1024:  # 80 MB sanity cap
+                    raise ValueError("EXE larger than 80 MB — aborting")
+                f.write(chunk)
+        if total < 1024 * 1024:  # a real PyInstaller build is many MB
+            raise ValueError("downloaded file is too small to be a valid EXE")
+    except Exception as e:
+        log.exception("EXE download failed")
+        try:
+            os.remove(target)
+        except Exception:
+            pass
+        return False, f"Download failed ({e}).", None
+    log.info("Downloaded %s (%d bytes)", target, total)
+    return True, (f"Saved {os.path.basename(target)} ({total // (1024 * 1024)} MB). "
+                  "Close this app, delete the old PhoneRemote.exe, rename the new file to "
+                  "PhoneRemote.exe, then run it."), target
+
+def update_exe_in_place(path):
+    """Swap a downloaded EXE over the running one via a detached helper (Windows only)."""
+    if sys.platform != "win32" or not getattr(sys, 'frozen', False):
+        return False
+    cur = sys.executable
+    bat = os.path.join(APP_DIR, "_swap_exe.bat")
+    try:
+        with open(bat, 'w', encoding='utf-8') as f:
+            f.write('@echo off\r\ntimeout /t 3 /nobreak >nul\r\n')
+            f.write(f'copy /y "{path}" "{cur}"\r\n')
+            f.write(f'del "{path}"\r\n')
+            f.write(f'start "" "{cur}"\r\n')
+            f.write('del "%~f0"\r\n')
+        subprocess.Popen([bat], creationflags=0x08000000, close_fds=True)
+        threading.Timer(1.0, lambda: os._exit(0)).start()
+        return True
+    except Exception:
+        log.exception("update_exe_in_place failed")
+        return False
+
 # ---------------------------------------------------------------- input helpers
 def do_combo(n):
     ks = CB.get(n, [])
@@ -677,6 +1019,16 @@ label{font-size:11px;color:#777}
 .padBtns{display:flex;gap:6px;margin-top:6px}
 .padBtns .b{flex:1}
 #tapRipple{position:absolute;width:28px;height:28px;border:2px solid #00ff88;border-radius:50%;pointer-events:none;transform:translate(-50%,-50%);display:none}
+.devRow{display:flex;align-items:center;gap:8px;background:#1a1a1a;border-radius:8px;padding:10px;margin-bottom:6px}
+.devName{flex:1;font-size:13px;color:#ddd;word-break:break-word}
+.devMeta{font-size:10px;color:#666;margin-top:2px}
+.devRow .b{flex:0 0 auto;padding:8px 10px;font-size:11px}
+.updBox{background:#0d1a12;border:1px solid #1f3d2a;border-radius:10px;padding:12px;font-size:12px;color:#aaa;line-height:1.5}
+.updBox b{color:#00ff88}
+.updBtns{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.updBtns .b{flex:1;min-width:120px}
+#updStatus{font-size:12px;color:#ff9500;margin-top:8px;min-height:16px;word-break:break-word}
+#updNotes{font-size:11px;color:#777;margin-top:6px;max-height:120px;overflow-y:auto;white-space:pre-wrap}
 </style></head><body>
 
 <div id="pinS">
@@ -684,6 +1036,10 @@ label{font-size:11px;color:#777}
 <p>Enter 6-digit PIN from PC<br>iPhone · Android · iPad · Tablets · Any browser</p>
 <input id="pinI" type="tel" maxlength="6" placeholder="------" inputmode="numeric" autocomplete="off" aria-label="PIN">
 <button id="pinB" onclick="chkPin()">CONNECT</button>
+<label id="trustLbl" style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:#aaa;text-align:left;min-height:44px">
+<input type="checkbox" id="trustMe" checked style="width:22px;height:22px;flex-shrink:0"> Remember this device — no more PIN</label>
+<input id="devName" maxlength="40" placeholder="Device name (e.g. My iPhone)" autocomplete="off" aria-label="Device name" style="width:220px;padding:10px;border-radius:10px;border:1px solid #333;background:#111;color:#fff;font-size:14px;outline:none">
+<p style="font-size:11px;color:#555;margin-top:10px;max-width:300px">Trusted devices stay logged in on every browser until you remove them in ⚙️ Settings.</p>
 <p id="pinE">❌ Wrong PIN!</p>
 </div>
 
@@ -845,7 +1201,29 @@ label{font-size:11px;color:#777}
 <div id="connInfo" style="background:#1a1a1a;padding:10px;border-radius:8px;font-size:12px;color:#aaa"></div>
 <div id="qrBox" style="text-align:center;margin-top:8px"></div>
 </div>
+<div class="sec"><h3>🔑 Trusted Devices (auto-login)</h3>
+<p style="font-size:11px;color:#888;margin:0 0 6px">Trusted devices open the remote instantly — no PIN, on any browser, even from another network. Remove one to lock it out.</p>
+<div id="devList"></div>
+<div class="updBtns">
+<button class="b bl" onclick="trustThis()">✔ Trust this device</button>
+<button class="b pk" onclick="forgetThisDevice()">🚪 Forget this device</button>
+</div>
+<button class="b gr" style="width:100%;margin-top:6px" onclick="revokeAllDevices()">🚫 Remove ALL trusted devices</button>
+</div>
 <div class="sec"><h3>🔄 Update System</h3>
+<div class="updBox" id="updInfo">Installed: <b>v__VERSION__</b> · Checking GitHub…</div>
+<div class="updBtns">
+<button class="b g" onclick="checkUpdate(true)">🔎 Check for updates</button>
+<button class="b o" id="updNowBtn" onclick="updateFromGithub()" style="display:none">⬇️ Update now</button>
+<button class="b bl" id="exeBtn" onclick="downloadExe()" style="display:none">💾 Download EXE</button>
+</div>
+<p id="updStatus"></p>
+<div id="updNotes"></div>
+<div class="row" style="margin-top:8px">
+<input id="repoIn" placeholder="GitHub repo (owner/name)" aria-label="Update repository" style="flex:1;padding:10px;border-radius:8px;background:#1a1a1a;color:#fff;border:1px solid #444;font-size:13px;min-height:44px">
+<button class="b gr" onclick="saveRepo()">Save</button>
+</div>
+<details style="margin-top:10px"><summary style="font-size:11px;color:#666;min-height:32px">Advanced: paste code manually</summary>
 <p style="font-size:11px;color:#888">Paste new Python code below and tap Apply. App will update and restart. No CMD needed.</p>
 <textarea id="updateCode" placeholder="Paste new PhoneRemote.py code here..." style="height:120px;font-size:12px;font-family:monospace"></textarea>
 <div class="row">
@@ -853,6 +1231,7 @@ label{font-size:11px;color:#777}
 <button class="b gr" onclick="document.getElementById('updateCode').value=''">Clear</button>
 </div>
 <p id="updateStatus" style="font-size:11px;color:#ff9500;margin-top:4px"></p>
+</details>
 </div>
 </div>
 
@@ -868,7 +1247,21 @@ label{font-size:11px;color:#777}
 
 <script>
 let ok=false,ls='',lt=null,scrT=null,deferredPrompt=null,fc=0,ft=Date.now(),isFull=false,fsT=null;
-let authToken=sessionStorage.getItem('pcr_token')||'';
+let deviceKey=localStorage.getItem('pcr_device_key')||'';
+let deviceId=localStorage.getItem('pcr_device_id')||'';
+let deviceName=localStorage.getItem('pcr_device_name')||'';
+// Session token survives browser restarts when this device is trusted (#21).
+let authToken=(localStorage.getItem('pcr_token')||sessionStorage.getItem('pcr_token')||'');
+function saveAuth(tok){
+    authToken=tok||'';
+    try{sessionStorage.setItem('pcr_token',authToken)}catch(e){}
+    try{if(authToken)localStorage.setItem('pcr_token',authToken)}catch(e){}
+}
+function saveDevice(key,id,name){
+    if(key){deviceKey=key;localStorage.setItem('pcr_device_key',key)}
+    if(id){deviceId=id;localStorage.setItem('pcr_device_id',id)}
+    if(name){deviceName=name;localStorage.setItem('pcr_device_name',name)}
+}
 
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;document.getElementById('installBox').style.display='block'});
 function doInstall(){if(!deferredPrompt)return;deferredPrompt.prompt();deferredPrompt.userChoice.then(r=>{if(r.outcome==='accepted')document.getElementById('installBox').style.display='none';deferredPrompt=null})}
@@ -883,19 +1276,36 @@ function switchTab(t,btn){
     if(t==='set')loadSettings();
 }
 
+function authBody(extra){
+    const b=extra||{};
+    if(deviceKey)b.device_key=deviceKey;
+    return b;
+}
 function chkPin(){
-    fetch('/api/pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:document.getElementById('pinI').value})})
+    const remember=document.getElementById('trustMe').checked;
+    const name=document.getElementById('devName').value.trim();
+    fetch('/api/pin',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(authBody({pin:document.getElementById('pinI').value,remember:remember,device_name:name}))})
     .then(r=>r.json()).then(d=>{
-        if(d.ok){authToken=d.token||'';sessionStorage.setItem('pcr_token',authToken);goMain();}
+        if(d.ok){saveAuth(d.token);saveDevice(d.device_key,d.device_id,d.device_name);goMain();}
         else{document.getElementById('pinE').innerText=d.error||'❌ Wrong PIN!';document.getElementById('pinE').style.display='block';document.getElementById('pinI').value=''}
     })
     .catch(()=>{document.getElementById('pinE').innerText='Cannot reach PC';document.getElementById('pinE').style.display='block'})
 }
 document.getElementById('pinI').addEventListener('keyup',e=>{if(e.key==='Enter')chkPin()});
-fetch('/api/checklocal').then(r=>r.json()).then(d=>{if(d.local){authToken=d.token||'';sessionStorage.setItem('pcr_token',authToken);goMain()}}).catch(()=>{});
+if(deviceName)document.getElementById('devName').value=deviceName;
+// Auto-login: trusted device key, or same network as the PC (#21).
+fetch('/api/checklocal',{headers:deviceKey?{'X-Device-Key':deviceKey}:{}}).then(r=>r.json()).then(d=>{
+    if(d.trusted||d.local){saveAuth(d.token);if(d.device)saveDevice(null,null,d.device);goMain()}
+}).catch(()=>{});
 
 function goMain(){
     ok=true;document.getElementById('pinS').style.display='none';document.getElementById('main').style.display='block';startScr();
+}
+function forgetThisDevice(){
+    fetch('/api/trust',{method:'POST',headers:authHeaders(),body:JSON.stringify({action:'revoke',id:deviceId,device_key:deviceKey})})
+    .then(r=>r.json()).then(()=>{localStorage.removeItem('pcr_device_key');localStorage.removeItem('pcr_device_id');localStorage.removeItem('pcr_device_name');localStorage.removeItem('pcr_token');location.reload()})
+    .catch(()=>{localStorage.clear();location.reload()});
 }
 
 function authHeaders(){return {'Content-Type':'application/json','X-Auth-Token':authToken}}
@@ -947,6 +1357,7 @@ function clearHist(){if(!confirm('Delete all?'))return;P('/api/clearhistory',{})
 const SETS=[
     {key:'auto_start',label:'Auto-Start with Windows',desc:'Starts when PC turns on'},
     {key:'auto_connect',label:'Auto-Connect Local',desc:'No PIN for local devices'},
+    {key:'trust_devices',label:'Trusted-Device Auto-Login',desc:'Remembered devices skip the PIN'},
     {key:'background_mode',label:'Background Mode',desc:'Runs in tray when closed'},
     {key:'allow_remote',label:'Allow Remote (Internet)',desc:'Internet users need PIN'},
     {key:'allow_local',label:'Allow Local Network',desc:'Hotspot/WiFi users'},
@@ -962,7 +1373,98 @@ function loadSettings(){
         document.getElementById('connInfo').innerHTML=`Status: <b style="color:#00ff88">${esc(d.connection||'--')}</b><br>PC IPs:<br>${ips}<br>Devices: ${esc(String(d.devices||0))}<br>PIN: ${esc(d.pin||'--')}<br>Version: ${esc(d.version||'--')}`;
         document.getElementById('resInfo').innerText='Current: '+(d.resolution||'480p');
         if(d.qr){document.getElementById('qrBox').innerHTML=`<img src="${d.qr}" alt="QR code" style="width:180px;height:180px;border-radius:8px">`}
+        if(d.update_repo!==undefined)document.getElementById('repoIn').value=d.update_repo;
+        window._frozen=!!d.frozen;window._ver=d.version;
+        renderDevices(d.trusted_devices||[],d.current_device,d.trusted_here);
+        checkUpdate(false);
     }).catch(()=>{});
+}
+function fmtDate(ts){if(!ts)return 'never';try{return new Date(ts*1000).toLocaleString()}catch(e){return '--'}}
+function renderDevices(list,currentId,here){
+    const c=document.getElementById('devList');
+    if(!list.length){c.innerHTML='<p style="font-size:12px;color:#555">No trusted devices yet. Tick “Remember this device” when you enter the PIN.</p>';return}
+    c.innerHTML=list.map(d=>`<div class="devRow"><div class="devName">${esc(d.name||'Device')}${d.id===currentId?' <span style="color:#00ff88">(this device)</span>':''}<div class="devMeta">Last seen: ${esc(fmtDate(d.last_seen))}</div></div>
+    <button class="b gr" onclick="renameDevice('${esc(d.id)}')" aria-label="Rename device">✎</button>
+    <button class="b pk" onclick="revokeDevice('${esc(d.id)}')" aria-label="Remove device">✕</button></div>`).join('');
+}
+function loadDevices(){P('/api/trust',{action:'list'}).then(r=>r.json()).then(d=>renderDevices(d.devices||[],d.current_id,!!d.current_id)).catch(()=>{})}
+function trustThis(){
+    const n=prompt('Name this device (e.g. My iPhone)',deviceName||'My device');
+    if(n===null)return;
+    P('/api/trust',{action:'add',name:n}).then(r=>r.json()).then(d=>{
+        if(d.device_key)saveDevice(d.device_key,d.device_id,d.device_name);
+        document.getElementById('st').innerText='Device trusted ✓';loadDevices();
+    }).catch(()=>{});
+}
+function renameDevice(id){
+    const n=prompt('New name for this device','');
+    if(!n)return;
+    P('/api/trust',{action:'rename',id:id,name:n}).then(r=>r.json()).then(()=>loadDevices()).catch(()=>{});
+}
+function revokeDevice(id){
+    if(!confirm('Remove this trusted device? It will need the PIN again.'))return;
+    P('/api/trust',{action:'revoke',id:id}).then(r=>r.json()).then(d=>{
+        if(id===deviceId){localStorage.removeItem('pcr_device_key');localStorage.removeItem('pcr_device_id');deviceKey='';deviceId=''}
+        renderDevices(d.devices||[],deviceId,!!deviceId);
+    }).catch(()=>{});
+}
+function revokeAllDevices(){
+    if(!confirm('Remove ALL trusted devices? Every device will need the PIN again.'))return;
+    P('/api/trust',{action:'revokeall'}).then(r=>r.json()).then(d=>{
+        localStorage.removeItem('pcr_device_key');localStorage.removeItem('pcr_device_id');
+        deviceKey='';deviceId='';renderDevices(d.devices||[],null,false);
+    }).catch(()=>{});
+}
+function saveRepo(){
+    const v=document.getElementById('repoIn').value.trim();
+    P('/api/setting',{key:'update_repo',value:v}).then(r=>r.json()).then(d=>{
+        document.getElementById('updStatus').innerText=d.ok?'Update source saved.':(d.error||'Could not save');
+        if(d.ok)checkUpdate(true);
+    }).catch(()=>{});
+}
+// --- Update system (#22)
+function checkUpdate(loud){
+    const box=document.getElementById('updInfo'), st=document.getElementById('updStatus');
+    if(loud)st.innerText='Checking GitHub…';
+    G('/api/update/check').then(r=>r.json()).then(d=>{
+        window._upd=d;
+        document.getElementById('updNowBtn').style.display='none';
+        document.getElementById('exeBtn').style.display='none';
+        document.getElementById('updNotes').innerText='';
+        if(!d.ok){
+            box.innerHTML=`Installed: <b>v${esc(d.current||window._ver||'?')}</b> · ${esc(d.error||'Could not check')}`;
+            if(loud)st.innerText='';
+            return;
+        }
+        let html=`Installed: <b>v${esc(d.current)}</b> · Latest on GitHub: <b>v${esc(d.latest)}</b>`;
+        if(d.newer){
+            html+=`<br>⬆️ <b style="color:#ff9500">Update available!</b>`;
+            document.getElementById('updNowBtn').style.display='block';
+        }else{html+='<br>✅ You are up to date.'}
+        if(d.frozen)html+='<br>Running as <b>PhoneRemote.exe</b> — updates install by downloading the new EXE.';
+        box.innerHTML=html;
+        if(d.release_notes)document.getElementById('updNotes').innerText=d.release_notes;
+        if(d.exe_url)document.getElementById('exeBtn').style.display='block';
+        if(loud)st.innerText=d.newer?'Update available!':'Up to date.';
+    }).catch(()=>{box.innerHTML='Could not reach GitHub (is the PC online?)';if(loud)st.innerText=''});
+}
+function updateFromGithub(){
+    if(!confirm('Download the new version from GitHub and restart the app?'))return;
+    const st=document.getElementById('updStatus');
+    st.innerText='Downloading and installing… (this can take a few seconds)';
+    P('/api/update/github',{}).then(r=>r.json()).then(d=>{
+        st.innerText=d.msg||'Done';
+        if(d.ok)setTimeout(()=>location.reload(),6000);
+    }).catch(()=>{st.innerText='Update failed'});
+}
+function downloadExe(){
+    const inst=window._frozen&&confirm('This copy is PhoneRemote.exe. Download AND install the new EXE and restart?');
+    const st=document.getElementById('updStatus');
+    st.innerText='Downloading PhoneRemote.exe from GitHub…';
+    P('/api/update/download-exe',{install:inst}).then(r=>r.json()).then(d=>{
+        st.innerText=d.msg||(d.ok?'Done':'Download failed');
+        if(d.replaced)setTimeout(()=>location.reload(),8000);
+    }).catch(()=>{st.innerText='Download failed'});
 }
 function setSetting(k,v){P('/api/setting',{key:k,value:v}).then(()=>document.getElementById('st').innerText='Saved: '+k)}
 function setRes(r){P('/api/setting',{key:'resolution',value:r}).then(()=>{document.getElementById('resInfo').innerText='Current: '+r;document.getElementById('st').innerText='Resolution: '+r})}
@@ -1103,7 +1605,7 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch
 @app.route("/")
 def index():
     touch_device(request.remote_addr or 'unknown')
-    return render_template_string(HTML)
+    return render_template_string(HTML.replace("__VERSION__", VERSION))
 
 @app.route("/manifest.json")
 def manifest():
@@ -1121,32 +1623,98 @@ def icon():
 
 @app.route("/api/checklocal")
 def api_checklocal():
+    ip = request.remote_addr or 'unknown'
+    touch_device(ip)
+    dev = trusted_device_from_key(request_device_key())
+    if dev:
+        # Trusted device (#21): logs straight in — no PIN, works over the internet too.
+        mark_trusted_seen(dev, ip)
+        return jsonify(local=is_local_client(), trusted=True, device=dev.get("name"),
+                       token=issue_token())
     local = is_local_client() and settings.get("allow_local", True)
     if local:
-        touch_device(request.remote_addr or 'unknown')
-        return jsonify(local=True, token=issue_token())
-    return jsonify(local=False)
+        return jsonify(local=True, trusted=False, token=issue_token())
+    return jsonify(local=False, trusted=False)
+
+def _auth_response(ip, d, trusted_ok):
+    """Build the login response: session token, plus a device key when 'remember this device' is on."""
+    payload = {"ok": True, "token": issue_token(), "trusted": bool(trusted_ok)}
+    resp = None
+    if trusted_ok and settings.get("trust_devices", True) and not d.get("device_key"):
+        raw = trust_device(d.get("device_name"), request.headers.get('User-Agent', ''))
+        dev = trusted_device_from_key(raw)
+        payload["device_key"] = raw
+        payload["device_id"] = dev.get("id") if dev else None
+        payload["device_name"] = dev.get("name") if dev else None
+        resp = jsonify(payload)
+        set_device_cookie(resp, raw)
+        log.info("Trusted device added: %s", payload.get("device_name"))
+    return resp or jsonify(payload)
 
 @app.route("/api/pin", methods=["POST"])
 def api_pin():
     ip = request.remote_addr or 'unknown'
+    d = get_json_safe()
+    # 1) Trusted device (#21): no PIN needed. Checked before rate limiting on purpose.
+    dev = trusted_device_from_key(request_device_key(d))
+    if dev:
+        mark_trusted_seen(dev, ip)
+        record_pin_success(ip)
+        log.info("Trusted device login: %s from %s", dev.get("name"), ip)
+        return jsonify(ok=True, token=issue_token(), trusted=True,
+                       device_name=dev.get("name"), device_id=dev.get("id"))
     if pin_rate_limited(ip):
         log.warning("PIN rate-limited for %s", ip)
         return jsonify(ok=False, error="Too many attempts. Try again in a minute."), 429
-    d = get_json_safe()
-    # Local auto-connect still issues a token (no PIN needed on your own Wi-Fi/hotspot).
+    # 2) Local auto-connect still issues a token (no PIN needed on your own Wi-Fi/hotspot).
     if is_local_client() and settings.get("allow_local", True):
         touch_device(ip)
         record_pin_success(ip)
-        return jsonify(ok=True, token=issue_token())
-    if settings.get("allow_remote", True) and d.get("pin") == PIN:
+        return _auth_response(ip, d, d.get("remember", True))
+    # 3) PIN (remote users).
+    if settings.get("allow_remote", True) and hmac.compare_digest(str(d.get("pin", "")).encode('utf-8'),
+                                                                 str(PIN).encode('utf-8')):
         touch_device(ip)
         record_pin_success(ip)
         log.info("PIN auth success from %s", ip)
-        return jsonify(ok=True, token=issue_token())
+        return _auth_response(ip, d, d.get("remember", True))
     record_pin_failure(ip)
     log.warning("PIN auth failed from %s", ip)
     return jsonify(ok=False, error="Wrong PIN!")
+
+@app.route("/api/trust", methods=["POST"])
+@require_auth
+def api_trust():
+    """Trusted-device management: list / add / rename / revoke / revokeall (#21)."""
+    d = get_json_safe()
+    action = d.get("action", "list")
+    if action == "add":
+        raw = trust_device(d.get("name"), request.headers.get('User-Agent', ''))
+        dev = trusted_device_from_key(raw)
+        resp = jsonify(ok=True, device_key=raw, device_id=dev.get("id"),
+                       device_name=dev.get("name"), devices=public_trusted_devices())
+        set_device_cookie(resp, raw)
+        log.info("Trusted device added: %s", dev.get("name"))
+        return resp
+    if action == "rename":
+        ok = rename_trusted_device(d.get("id"), d.get("name"))
+        return jsonify(ok=ok, devices=public_trusted_devices())
+    if action == "revoke":
+        ok = revoke_trusted_device(d.get("id"))
+        resp = jsonify(ok=ok, devices=public_trusted_devices())
+        me = trusted_device_from_key(request_device_key(d))
+        if not me and request.cookies.get(DEVICE_COOKIE):
+            resp.delete_cookie(DEVICE_COOKIE, path='/')  # revoked this very browser
+        return resp
+    if action == "revokeall":
+        revoke_all_trusted_devices()
+        resp = jsonify(ok=True, devices=[])
+        resp.delete_cookie(DEVICE_COOKIE, path='/')
+        log.info("All trusted devices revoked")
+        return resp
+    me = trusted_device_from_key(request_device_key(d))
+    return jsonify(ok=True, devices=public_trusted_devices(), trust_devices=settings.get("trust_devices", True),
+                   current_id=me.get("id") if me else None)
 
 @app.route("/api/devices")
 @require_auth
@@ -1154,7 +1722,7 @@ def api_devices():
     prune_devices()
     with device_lock:
         n = len(connected_devices)
-    return jsonify(count=n, status=connection_status)
+    return jsonify(count=n, status=connection_status, trusted=len(_trusted_list()))
 
 @app.route("/api/history")
 @require_auth
@@ -1189,8 +1757,13 @@ def api_settings():
             qr_data_url = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
         except Exception:
             log.exception("QR generation failed")
-    return jsonify(**settings, connection=connection_status, ip=SERVER_IP,
-                   ips=SERVER_IPS, devices=n, version=VERSION, qr=qr_data_url)
+    safe = {k: v for k, v in settings.items() if k != "trusted_devices"}  # never expose hashes (#21)
+    me = trusted_device_from_key(request_device_key())
+    return jsonify(**safe, connection=connection_status, ip=SERVER_IP,
+                   ips=SERVER_IPS, devices=n, version=VERSION, qr=qr_data_url,
+                   trusted_devices=public_trusted_devices(), trusted=len(_trusted_list()),
+                   current_device=me.get("id") if me else None, trusted_here=bool(me),
+                   frozen=bool(getattr(sys, 'frozen', False)))
 
 @app.route("/api/setting", methods=["POST"])
 @require_auth
@@ -1201,7 +1774,7 @@ def api_setting():
     if k == "pin":
         return jsonify(ok=False, error="PIN cannot be changed via settings"), 403
     if k in settings and v is not None:
-        # Validate resolution / monitor.
+        # Validate resolution / monitor / update repo.
         if k == "resolution" and v not in RES_MAP:
             return jsonify(ok=False, error="Invalid resolution"), 400
         if k == "monitor":
@@ -1209,6 +1782,10 @@ def api_setting():
                 v = int(v)
             except Exception:
                 return jsonify(ok=False, error="Invalid monitor"), 400
+        if k == "update_repo":
+            v = str(v).strip().strip('/')
+            if v and not re.match(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$', v):
+                return jsonify(ok=False, error="Use the form owner/repo (or leave empty)"), 400
         settings[k] = v
         save_settings(settings)
         if k == "auto_start":
@@ -1355,47 +1932,47 @@ def api_screen():
 @app.route("/api/update", methods=["POST"])
 @require_auth
 def api_update():
+    """Manual update: paste new PhoneRemote.py code (#12)."""
     code = get_json_safe().get("code", "")
-    if len(code) < 100:
-        return jsonify(ok=False, msg="Code too short")
-    if len(code.encode('utf-8', errors='ignore')) > MAX_UPDATE_BYTES:
-        return jsonify(ok=False, msg=f"Code too large (max {MAX_UPDATE_BYTES//1024} KB)")
-    if "PhoneRemote" not in code and "VERSION" not in code:
-        return jsonify(ok=False, msg="Does not look like PhoneRemote.py")
-    try:
-        new_py = os.path.join(APP_DIR, "PhoneRemote_new.py")
-        with open(new_py, 'w', encoding='utf-8') as f:
-            f.write(code)
-        # Syntax check before replacing (#12).
-        try:
-            py_compile.compile(new_py, doraise=True)
-        except Exception as e:
-            os.remove(new_py)
-            return jsonify(ok=False, msg=f"Syntax error in new code: {e}")
-        # Backup current file (#12).
-        cur_py = os.path.join(APP_DIR, "PhoneRemote.py")
-        if os.path.exists(cur_py):
-            backup = cur_py + f".bak-{datetime.datetime.now():%Y%m%d%H%M%S}"
-            shutil.copy2(cur_py, backup)
-            log.info("Backed up current PhoneRemote.py to %s", backup)
-        bat = os.path.join(APP_DIR, "_auto_update.bat")
-        exe = sys.executable if getattr(sys, 'frozen', False) else ""
-        with open(bat, 'w', encoding='utf-8') as f:
-            f.write('@echo off\ntimeout /t 2 /nobreak >nul\n')
-            f.write(f'copy /y "{new_py}" "{cur_py}"\n')
-            f.write(f'del "{new_py}"\n')
-            if exe:
-                # Use the running interpreter's PyInstaller if available; fall back to `pyinstaller`.
-                f.write(f'"{exe}" -m PyInstaller --onefile --noconsole --name PhoneRemote "{cur_py}" --distpath "{APP_DIR}" --workpath "%TEMP%\\prb" --specpath "%TEMP%\\prb" -y >> "{LOG_FILE}" 2>&1\n')
-            f.write(f'del "%~f0"\n')
-            if exe:
-                f.write(f'start "" "{exe}"\n')
-        subprocess.Popen([bat], creationflags=0x08000000 if sys.platform == "win32" else 0)
-        log.info("Update applied; restarting.")
-        return jsonify(ok=True, msg="Update applied! Restarting...")
-    except Exception as e:
-        log.exception("api_update failed")
-        return jsonify(ok=False, msg=str(e))
+    ok, msg = apply_new_source(code)
+    if not ok:
+        return jsonify(ok=False, msg=msg)
+    restart_app()
+    return jsonify(ok=True, msg=msg)
+
+@app.route("/api/update/check")
+@require_auth
+def api_update_check():
+    """Ask GitHub whether a newer version exists (#22)."""
+    return jsonify(check_for_update())
+
+@app.route("/api/update/github", methods=["POST"])
+@require_auth
+def api_update_github():
+    """One-click update: pull the newest PhoneRemote.py from GitHub, install, restart (#22)."""
+    ok, msg = apply_update_from_github()
+    if ok:
+        restart_app()
+    return jsonify(ok=ok, msg=msg, current=VERSION)
+
+@app.route("/api/update/download-exe", methods=["POST"])
+@require_auth
+def api_update_download_exe():
+    """Download the PhoneRemote.exe built by GitHub Actions for the latest release (#22)."""
+    ok, msg, path = download_release_exe()
+    replaced = False
+    if ok and get_json_safe().get("install") and path:
+        replaced = update_exe_in_place(path)
+    return jsonify(ok=ok, msg=msg, path=path, restarted=replaced)
+
+@app.route("/api/update/exe")
+@require_auth
+def api_update_exe_info():
+    """Where to get / build the EXE (#22)."""
+    slug = repo_slug()
+    return jsonify(frozen=bool(getattr(sys, 'frozen', False)), version=VERSION, repo=slug,
+                   release_url=f"https://github.com/{slug}/releases/latest" if slug else None,
+                   build_hint="Run BuildEXE.bat on the PC to build PhoneRemote.exe locally.")
 
 def run_flask(host='0.0.0.0', port=5000):
     try:
@@ -1437,11 +2014,53 @@ def parse_args(argv=None):
     p.add_argument('--no-admin', action='store_true', help='Skip admin elevation')
     p.add_argument('--no-tray', action='store_true', help='Disable system tray')
     p.add_argument('--no-firewall', action='store_true', help='Skip firewall rule')
+    p.add_argument('--check-update', action='store_true', help='Check GitHub for a newer version and exit')
+    p.add_argument('--update', action='store_true', help='Download the newest version from GitHub, install it and exit')
+    p.add_argument('--list-devices', action='store_true', help='List trusted devices and exit')
+    p.add_argument('--forget-device', default=None, metavar='ID', help='Revoke a trusted device by id (or "all")')
     return p.parse_args(argv)
+
+def run_cli_command(args):
+    """Maintenance commands that run and exit (no server). Returns True if handled."""
+    if args.list_devices:
+        devs = public_trusted_devices()
+        if not devs:
+            print("No trusted devices.")
+        for d in devs:
+            print(f"{d['id']}  {d['name']:<24} last seen: {datetime.datetime.fromtimestamp(d['last_seen']):%Y-%m-%d %H:%M}"
+                  if d.get('last_seen') else f"{d['id']}  {d['name']}")
+        return True
+    if args.forget_device:
+        if args.forget_device.lower() == 'all':
+            revoke_all_trusted_devices()
+            print("All trusted devices removed. Every device will need the PIN again.")
+        else:
+            ok = revoke_trusted_device(args.forget_device)
+            print("Removed." if ok else "No trusted device with that id (use --list-devices).")
+        return True
+    if args.check_update:
+        info = check_for_update()
+        if not info.get("ok"):
+            print("Update check failed:", info.get("error"))
+        else:
+            print(f"Installed: v{info['current']}   Latest: v{info['latest']}")
+            print("Update available! Run: python PhoneRemote.py --update" if info["newer"] else "Already up to date.")
+            if info.get("exe_url"):
+                print("EXE download:", info["exe_url"])
+            if info.get("release_url"):
+                print("Releases:", info["release_url"])
+        return True
+    if args.update:
+        ok, msg = apply_update_from_github()
+        print(msg)
+        return True
+    return False
 
 def main():
     global SERVER_IP, SERVER_IPS, PIN
     args = parse_args()
+    if run_cli_command(args):
+        return
     if args.no_admin:
         os.environ["PHONEREMOTE_NO_ADMIN"] = "1"
     if args.pin:
@@ -1496,7 +2115,9 @@ def main():
     pf = tk.Frame(root, bg='#1a1a2e', padx=20, pady=8)
     pf.pack(pady=3)
     tk.Label(pf, text=f"🔐  PIN:  {PIN}", font=("Arial", 22, "bold"), bg='#1a1a2e', fg='#fff').pack()
-    tk.Label(pf, text="(remote users only)", font=("Arial", 9), bg='#1a1a2e', fg='#666').pack()
+    tk.Label(pf, text="(new devices only)", font=("Arial", 9), bg='#1a1a2e', fg='#666').pack()
+    trusted_lbl = tk.Label(pf, text="", font=("Arial", 9, "bold"), bg='#1a1a2e', fg='#00ff88')
+    trusted_lbl.pack(pady=(2, 0))
     tk.Label(root, text="✅ Local = auto-connect · No PIN needed", font=("Arial", 10, "bold"), bg='#111', fg='#30d158').pack(pady=(4, 2))
     tk.Label(root, text="Open on any phone (same Wi-Fi or hotspot):", font=("Arial", 11), bg='#111', fg='#888').pack(pady=(4, 2))
     # Show ALL URLs (#1) with copy buttons.
@@ -1516,7 +2137,8 @@ def main():
     sl = tk.Label(root, text="🟢 Starting...", font=("Arial", 9), bg='#111', fg='#30d158')
     sl.pack(pady=2)
     tk.Label(root, text=f"📁 {HISTORY_FILE}", font=("Arial", 7), bg='#111', fg='#333').pack()
-    tk.Label(root, text="Close = tray · Right-click tray to quit", font=("Arial", 8), bg='#111', fg='#444').pack(side='bottom', pady=6)
+    tk.Label(root, text=f"Update: python PhoneRemote.py --update  ·  v{VERSION}", font=("Arial", 8), bg='#111', fg='#444').pack(side='bottom', pady=(2, 0))
+    tk.Label(root, text="Close = tray · Right-click tray to quit", font=("Arial", 8), bg='#111', fg='#444').pack(side='bottom', pady=4)
 
     def us():
         while True:
@@ -1526,7 +2148,9 @@ def main():
                 with device_lock:
                     n = len(connected_devices)
                 ic = {"internet": "🌐", "local": "📶", "offline": "⏳", "starting": "🔄"}
-                sl.config(text=f"{ic.get(connection_status,'❓')} {connection_status.upper()} · {settings.get('resolution','480p')} · {n} device(s)")
+                nt = len(_trusted_list())
+                trusted_lbl.config(text=f"🔑 {nt} trusted device(s) auto-login" if nt else "🔑 No trusted devices yet")
+                sl.config(text=f"{ic.get(connection_status,'❓')} {connection_status.upper()} · {settings.get('resolution','480p')} · {n} online · v{VERSION}")
             except Exception:
                 break
     threading.Thread(target=us, daemon=True).start()
