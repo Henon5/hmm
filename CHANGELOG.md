@@ -1,5 +1,22 @@
 # Changelog
 
+## 6.4 — 2026-12-25
+
+### Share websites and information between the PC and the tablet (#25)
+- **Push from the PC to the tablet.** Press **Ctrl+Alt+P** on the PC (or right-click the tray icon -> *Send clipboard to tablet*, or run `PhoneRemote.py --send-clipboard`) and whatever you just copied — normally a web address — appears on the tablet by itself, ready to open in one tap. `--send <url>` and `--send-file <path>` work from the command line too.
+- **Share links and text from any device** (Settings -> *Share between the PC and this device*). Incoming shares arrive on every connected device as a banner — in tablet view nothing is added to the screen unless something actually arrives.
+- **Clipboard both ways**: read the PC clipboard on the tablet, or put text from the tablet onto the PC clipboard (optionally pasted straight in).
+- Optional *Open shared links automatically* switch.
+
+### Transfer files between the PC and the tablet (#25)
+- **Tablet -> PC**: pick or drop files and they are saved in a `PhoneRemote` folder inside the PC's Downloads. Existing files are never overwritten (a `(1)` suffix is added).
+- **PC -> tablet**: browse the PC's home folder from the tablet and save any file, or *Send* a file so every device gets a one-tap download.
+- Security: the file browser is confined to the user's home folder — absolute paths, drive letters, `..` traversal and symlinks leading outside are refused (404) — every route requires auth, uploads are capped at 200 MB, and filenames are sanitised.
+
+### Making the tablet a real second screen — without buying a monitor (#25)
+- The in-app guide now says it plainly: **no extra hardware is needed**. A free *virtual display driver* (Parsec VDD / spacedesk) adds an extra screen to Windows in software, and the tablet shows it over the Wi-Fi you already have — then you can drag a browser window off the PC screen onto the tablet and work there.
+- New buttons open the driver download page and Windows display settings on the PC (fixed, allowlisted targets only), plus *Rescan displays*.
+
 ## 6.3 — 2026-12-25
 
 ### Tablet mode is now literally just a screen (#24)

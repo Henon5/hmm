@@ -1,4 +1,5 @@
 """Tests for Phone Remote v6.0 (#15). Run: python -m pytest tests/ -v"""
+import io
 import os
 import sys
 import json
@@ -878,3 +879,173 @@ def test_direct_typing_is_always_on_in_tablet_mode(client):
     assert "raw:true" in body, "keystrokes are sent as real typing"
     assert "viewKind!=='tablet')return false" in body or "viewKind!=='tablet')return false;" in body.replace(" ", "")
     assert "toggleHwKb" not in body, "no on/off switch any more — the tablet is just a keyboard"
+
+
+# ================================================================ v6.4 #25 sharing + file transfer
+def test_looks_like_url():
+    assert pr.looks_like_url("https://example.com") is True
+    assert pr.looks_like_url("www.example.com/page") is True
+    assert pr.looks_like_url("hello there") is False
+    assert pr.looks_like_url("") is False
+    assert pr.looks_like_url("x" * 3000) is False
+
+def test_add_and_collect_shares():
+    pr.clear_share(clear_all=True)
+    item = pr.add_share("url", "https://example.com")
+    assert item and item["type"] == "url"
+    pr.add_share("text", "some text")
+    pr.add_share("nonsense", "x") is None
+    items = pr.pending_shares()
+    assert len(items) == 2
+    assert pr.pending_shares(since=items[-1]["ts"]) == []      # "since" filters correctly
+    pr.clear_share(item["id"])
+    assert len(pr.pending_shares()) == 1
+    pr.clear_share(clear_all=True)
+    assert pr.pending_shares() == []
+
+def test_add_share_rejects_empty_and_unknown_types():
+    pr.clear_share(clear_all=True)
+    assert pr.add_share("text", "   ") is None
+    assert pr.add_share("evil", "x") is None
+
+def test_shares_expire(monkeypatch):
+    pr.clear_share(clear_all=True)
+    item = pr.add_share("text", "old")
+    item["ts"] -= (pr.SHARE_TTL_SECONDS + 10)
+    assert pr.pending_shares() == []
+
+def test_share_pc_clipboard_detects_urls(monkeypatch):
+    pr.clear_share(clear_all=True)
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "https://example.com/x")
+    item = pr.share_pc_clipboard()
+    assert item["type"] == "url"
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "just words")
+    assert pr.share_pc_clipboard()["type"] == "clipboard"
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "   ")
+    assert pr.share_pc_clipboard() is None
+
+def test_safe_path_is_confined_to_home():
+    """The file browser must never escape the user's home folder (#25 security)."""
+    home = pr.home_root()
+    assert pr.safe_path("") == home
+    assert pr.safe_path("~") == home
+    assert pr.safe_path("Documents").startswith(home)
+    assert pr.safe_path("../../../etc/passwd") is None
+    assert pr.safe_path("/etc/passwd") is None            # absolute path outside home -> rejected
+    assert pr.safe_path("..\\..\\windows\\system32") is None
+    assert pr.safe_path("C:/Windows/System32") is None
+    assert pr.safe_path("C:\\Windows") is None
+    assert pr.safe_path("//etc/passwd") is None
+
+def test_safe_filename_strips_directories():
+    assert pr.safe_filename("../../evil.exe") == "evil.exe"
+    assert pr.safe_filename("C:\\Windows\\bad.dll") == "bad.dll"
+    assert pr.safe_filename("") 
+    assert pr.safe_filename("my report (final).pdf") == "my report (final).pdf"
+
+def test_list_directory_and_traversal(client, tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.txt").write_text("hi", encoding="utf-8")
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    d = client.get("/api/files?path=docs", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["ok"] and d["items"][0]["name"] == "a.txt"
+    bad = client.get("/api/files?path=../../etc", headers={"X-Auth-Token": pr.issue_token()})
+    assert bad.status_code == 404, "path traversal must be refused"
+
+def test_file_upload_and_download_roundtrip(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    h = {"X-Auth-Token": pr.issue_token()}
+    data = {"file": (io.BytesIO(b"hello tablet"), "note.txt")}
+    r = client.post("/api/files/upload", data=data, headers=h, content_type="multipart/form-data")
+    d = r.get_json()
+    assert d["ok"] and d["saved"][0]["name"] == "note.txt" and d["saved"][0]["size"] == 12
+    got = client.get("/api/files/download?path=note.txt", headers=h)
+    assert got.status_code == 200 and got.data == b"hello tablet"
+
+def test_upload_never_overwrites_existing_file(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    (tmp_path / "note.txt").write_text("original", encoding="utf-8")
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.post("/api/files/upload", data={"file": (io.BytesIO(b"new"), "note.txt")},
+                    headers=h, content_type="multipart/form-data")
+    assert r.get_json()["saved"][0]["name"] == "note (1).txt"
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "original"
+
+def test_download_outside_home_is_refused(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.get("/api/files/download?path=../../../etc/passwd", headers=h)
+    assert r.status_code == 404
+
+def test_oversized_upload_is_refused(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(pr, "MAX_FILE_BYTES", 10)
+    r = client.post("/api/files/upload", data={"file": (io.BytesIO(b"x" * 50), "big.bin")},
+                    headers={"X-Auth-Token": pr.issue_token()}, content_type="multipart/form-data")
+    assert r.status_code == 400 and r.get_json()["ok"] is False
+
+def test_share_and_inbox_routes(client):
+    pr.clear_share(clear_all=True)
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.post("/api/share", json={"type": "url", "value": "https://example.com"}, headers=h)
+    assert r.get_json()["ok"]
+    d = client.get("/api/inbox", headers=h).get_json()
+    assert len(d["items"]) == 1 and d["items"][0]["type"] == "url"
+    client.post("/api/inbox/ack", json={"id": d["items"][0]["id"]}, headers=h)
+    assert client.get("/api/inbox", headers=h).get_json()["items"] == []
+
+def test_share_empty_is_rejected(client):
+    r = client.post("/api/share", json={"type": "text", "value": "   "}, headers={"X-Auth-Token": pr.issue_token()})
+    assert r.status_code == 400
+
+def test_clipboard_routes(client, monkeypatch):
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "https://example.com")
+    monkeypatch.setattr(pr, "pc_clipboard_set", lambda t: True)
+    monkeypatch.setattr(pr, "instant_paste", lambda t: None)
+    h = {"X-Auth-Token": pr.issue_token()}
+    d = client.get("/api/clipboard", headers=h).get_json()
+    assert d["ok"] and d["text"] == "https://example.com" and d["is_url"] is True
+    assert client.post("/api/clipboard", json={"text": "hi"}, headers=h).get_json()["ok"] is True
+    assert client.post("/api/clipboard", json={"text": ""}, headers=h).status_code == 400
+
+def test_share_clipboard_route(client, monkeypatch):
+    pr.clear_share(clear_all=True)
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "https://example.com/a")
+    h = {"X-Auth-Token": pr.issue_token()}
+    d = client.post("/api/share/clipboard", json={}, headers=h).get_json()
+    assert d["ok"] and d["item"]["type"] == "url"
+    monkeypatch.setattr(pr, "pc_clipboard_get", lambda: "")
+    assert client.post("/api/share/clipboard", json={}, headers=h).status_code == 400
+
+def test_all_new_routes_require_auth(client):
+    for path in ["/api/inbox", "/api/clipboard", "/api/files", "/api/monitors"]:
+        assert client.get(path).status_code == 401, path
+    for path in ["/api/share", "/api/share/clipboard", "/api/inbox/ack", "/api/files/upload", "/api/files/send"]:
+        assert client.post(path, json={}).status_code == 401, path
+
+def test_cli_send_and_send_file(isolated_settings, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pr, "home_root", lambda: str(tmp_path))
+    pr.clear_share(clear_all=True)
+    assert pr.run_cli_command(pr.parse_args(["--send", "https://example.com"])) is True
+    assert "Sent" in capsys.readouterr().out
+    f = tmp_path / "doc.txt"; f.write_text("x", encoding="utf-8")
+    assert pr.run_cli_command(pr.parse_args(["--send-file", "doc.txt"])) is True
+    assert "Offered" in capsys.readouterr().out
+    assert len(pr.pending_shares()) == 2
+    assert pr.run_cli_command(pr.parse_args(["--send-file", "../etc/passwd"])) is True
+    assert "not found" in capsys.readouterr().out.lower()
+
+def test_page_has_share_and_file_ui(client):
+    body = client.get("/").data.decode("utf-8")
+    for needle in ["Share between the PC and this device", "Files between the PC and this device",
+                   "shareBanner", "Ctrl+Alt+P", "Send clipboard to tablet"]:
+        assert needle in body, needle
+
+def test_human_size():
+    assert pr.human_size(512) == "512 B"
+    assert pr.human_size(2048) == "2.0 KB"
+    assert pr.human_size(5 * 1024 * 1024) == "5.0 MB"

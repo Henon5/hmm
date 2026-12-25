@@ -71,6 +71,41 @@ Tablet view can show **any of your PC's displays**, not just the main one - so i
 
 The new screen shows up as *Display 2* - pick it and the tablet becomes that screen.
 
+## Sharing websites, information and files (PC <-> tablet)
+
+Everything here runs over **your own Wi-Fi network** — nothing goes to the internet.
+
+### Send a website from the PC to the tablet
+
+The quickest way: copy a link on the PC (**Ctrl+C**), then press **Ctrl+Alt+P**. The page appears on the tablet by itself — tap *Open on this device* and it opens in the tablet's browser.
+
+You can also:
+- right-click the tray icon on the PC -> **Send clipboard to tablet**, or
+- run `python PhoneRemote.py --send-clipboard`, `--send https://example.com`, or `--send-file Documents\report.pdf`.
+
+The tablet can also ask for the PC's clipboard itself (Settings -> *Get PC clipboard*), and there is an *Open shared links automatically* switch if you want pages to open with no tap at all.
+
+### Send things the other way
+
+Settings -> **Share between the PC and this device**: send any link or text, or **Put text on PC clipboard** (optionally pasted straight into the PC). Whatever is shared arrives on **every** connected device as a banner.
+
+### Transfer files both ways
+
+- **Tablet -> PC:** Settings -> **Send files to the PC** (pick or drop several). They land in a `PhoneRemote` folder inside the PC's Downloads. Existing files are never overwritten.
+- **PC -> tablet:** Settings -> **Get files from the PC** — browse the PC's home folder and tap *Save* on any file, or *Send* to offer it to all your devices for a one-tap download.
+
+Security: the browser can only reach files inside your own home folder — `..`, absolute paths, drive letters and symlinks pointing outside are refused — every request needs the session token, filenames are sanitised and transfers are capped at 200 MB.
+
+## Making the tablet a true second screen (no extra hardware)
+
+You do **not** need to buy a monitor. To drag a browser window off the PC screen onto the tablet, Windows simply needs an extra display to exist — and that can be created **in software**:
+
+1. On the PC, install a free **virtual display driver** — **Parsec VDD** or **spacedesk**. (Settings -> *Only one display?* has a button that opens the download page on the PC, and another that opens Windows display settings.)
+2. Press **Rescan displays**. *Display 2* appears in the list.
+3. Pick *Display 2* -> **the tablet is now that screen**, over the Wi-Fi you already have.
+
+Now drag any window (a browser, a folder, a document) off the PC screen onto the tablet, and work on it with the tablet's keyboard — because the mouse can travel across the whole desktop and the keyboard types wherever the focus is. Nothing here needs the internet.
+
 ## Several devices at the same time
 
 **Yes — as many devices as you like can be connected at once**, and they all work together. Your tablet can be typing on the PC while a phone shows the screen, or two people can control the PC from two different rooms.
@@ -96,6 +131,7 @@ The new screen shows up as *Display 2* - pick it and the tablet becomes that scr
 | This Device → Auto / Phone / Tablet | Which interface this device gets. Remembered per device. |
 | This device's mirror quality | This device's own 480p/720p/1080p, independent of other devices. |
 | This tablet IS a PC display | Which PC screen this device shows, and where taps send the mouse. |
+| Open shared links automatically | Open a page the moment the PC sends it, no tap needed. |
 | Background Mode | Closing the window minimizes to the tray. |
 | Allow Remote (Internet) | Allows PIN-based access from non-local IPs. |
 | Allow Local Network | Allows auto-connect on your LAN/hotspot. |
@@ -193,6 +229,9 @@ python PhoneRemote.py --check-update         :: ask GitHub for a newer version
 python PhoneRemote.py --update               :: install the newest version from GitHub
 python PhoneRemote.py --list-devices         :: show trusted devices and their ids
 python PhoneRemote.py --forget-device <id>   :: revoke one device ("all" revokes every one)
+python PhoneRemote.py --send https://example.com   :: push a link to your devices
+python PhoneRemote.py --send-clipboard    :: push whatever you just copied on the PC
+python PhoneRemote.py --send-file Documents\report.pdf   :: offer a file to your devices
 ```
 
 ## Project layout
@@ -218,4 +257,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-110 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+130 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

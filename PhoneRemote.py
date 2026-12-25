@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.3"
+VERSION = "6.4"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -65,6 +65,7 @@ DEFAULT_SETTINGS = {
     "allow_remote": True, "allow_local": True, "screen_mirror": True,
     "save_history": True, "trust_devices": True, "pin": "", "resolution": "480p",
     "monitor": 1, "update_repo": GITHUB_REPO, "default_mode": "auto",
+    "auto_open_shared_links": False, "share_hotkey": True,
 }
 
 # ---------------------------------------------------------------- logging (#10)
@@ -288,6 +289,9 @@ LAUNCH_ALLOWLIST = {
     'mspaint': ('mspaint.exe', []), 'explorer': ('explorer.exe', []),
     'taskmgr': ('taskmgr.exe', []), 'chrome': ('chrome.exe', []),
     'msedge': ('msedge.exe', []), 'code': ('code.exe', []),
+    # Fixed, safe helpers for setting up the tablet as a second screen (#24)
+    'display_settings': ('cmd.exe', ['/c', 'start', '', 'ms-settings:display']),
+    'virtual_display_page': ('cmd.exe', ['/c', 'start', '', 'https://github.com/nomi-san/parsec-vdd/releases']),
 }
 
 # ---------------------------------------------------------------- networking (#1, #2)
@@ -716,6 +720,193 @@ def type_direct(text):
     if not text:
         return
     kb.type(text)
+
+# ---------------------------------------------------------------- sharing & files (#25)
+MAX_FILE_BYTES = 200 * 1024 * 1024      # 200 MB cap per transferred file
+MAX_SHARE_LEN = 20000                   # cap on shared text
+SHARE_TTL_SECONDS = 600                 # an uncollected share expires after 10 minutes
+SHARE_TYPES = ("url", "text", "file", "clipboard")
+
+_shares = []                            # newest last: {id,type,value,name,size,ts,source}
+_shares_lock = threading.Lock()
+
+def add_share(kind, value, name=None, size=None, source="pc"):
+    """Queue something from the PC for the connected devices to pick up (#25)."""
+    if kind not in SHARE_TYPES:
+        return None
+    if kind in ("text", "url", "clipboard"):
+        value = str(value or "")[:MAX_SHARE_LEN]
+        if not value.strip():
+            return None
+    item = {"id": secrets.token_hex(6), "type": kind, "value": value, "name": name,
+            "size": size, "ts": time.time(), "source": source}
+    now = time.time()
+    with _shares_lock:
+        _shares[:] = [x for x in _shares if now - x["ts"] < SHARE_TTL_SECONDS][-19:]
+        _shares.append(item)
+    log.info("Share queued: %s from %s", kind, source)
+    return item
+
+def pending_shares(since=0):
+    now = time.time()
+    with _shares_lock:
+        return [dict(x) for x in _shares if x["ts"] > float(since or 0) and now - x["ts"] < SHARE_TTL_SECONDS]
+
+def clear_share(share_id=None, clear_all=False):
+    with _shares_lock:
+        if clear_all:
+            _shares[:] = []
+            return True
+        before = len(_shares)
+        _shares[:] = [x for x in _shares if x["id"] != share_id]
+        return len(_shares) != before
+
+def pc_clipboard_get():
+    """Read the PC clipboard (never raises)."""
+    try:
+        import pyperclip
+        return pyperclip.paste() or ""
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-Command', 'Get-Clipboard -Raw'],
+                           capture_output=True, timeout=5, creationflags=0x08000000 if sys.platform == "win32" else 0)
+        return r.stdout.decode('utf-8', errors='replace').rstrip("\r\n")
+    except Exception:
+        log.exception("pc_clipboard_get failed")
+        return ""
+
+def pc_clipboard_set(text):
+    """Put text on the PC clipboard. Returns True on success."""
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        pass
+    try:
+        b64 = base64.b64encode(text.encode('utf-16-le')).decode()
+        ps = ("$t=[System.Text.Encoding]::Unicode.GetString("
+              "[System.Convert]::FromBase64String('%s')); Set-Clipboard -Value $t" % b64)
+        subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, timeout=5,
+                       creationflags=0x08000000 if sys.platform == "win32" else 0)
+        return True
+    except Exception:
+        log.exception("pc_clipboard_set failed")
+        return False
+
+def looks_like_url(text):
+    t = str(text or "").strip()
+    if not t or " " in t or len(t) > 2000:
+        return False
+    return bool(re.match(r'^(https?://\S+|www\.\S+)$', t, re.I))
+
+def share_pc_clipboard():
+    """Push whatever is on the PC clipboard to the connected devices (hotkey/tray) (#25)."""
+    text = pc_clipboard_get()
+    if not text.strip():
+        return None
+    kind = "url" if looks_like_url(text) else "clipboard"
+    return add_share(kind, text, source="pc")
+
+# ---- files: strictly confined to the user's home folder (#25)
+def home_root():
+    return os.path.abspath(os.path.expanduser("~"))
+
+def inbox_dir():
+    """Where files sent FROM the tablet are saved on the PC."""
+    base = os.path.join(home_root(), "Downloads")
+    if not os.path.isdir(base):
+        base = home_root()
+    d = os.path.join(base, "PhoneRemote")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        log.exception("inbox_dir failed")
+        return base
+    return d
+
+def safe_path(rel):
+    """
+    Resolve a path for the file browser, confined to the user's home folder.
+    Returns an absolute path, or None when the path tries to escape (#25 security).
+    """
+    rel = str(rel or "").replace("\\", "/").strip()
+    if rel in ("", "/", ".", "~"):
+        return home_root()
+    # Absolute paths and drive letters are refused outright rather than silently
+    # reinterpreted, so "C:/Windows" or "/etc/passwd" can never be reached (#25 security).
+    if rel.startswith("/") or re.match(r'^[A-Za-z]:', rel):
+        return None
+    if rel.startswith("~"):
+        rel = rel.lstrip("~").lstrip("/")
+    target = os.path.abspath(os.path.join(home_root(), rel))
+    root = home_root()
+    if target != root and not target.startswith(root + os.sep):
+        return None
+    try:
+        if os.path.islink(target):          # never follow a symlink out of the home folder
+            real = os.path.realpath(target)
+            if real != root and not real.startswith(root + os.sep):
+                return None
+    except Exception:
+        return None
+    return target
+
+def list_directory(rel):
+    """Folder listing for the tablet's file browser (#25)."""
+    path = safe_path(rel)
+    if not path or not os.path.isdir(path):
+        return None
+    items = []
+    try:
+        for entry in sorted(os.listdir(path), key=lambda n: (not os.path.isdir(os.path.join(path, n)), n.lower()))[:500]:
+            full = os.path.join(path, entry)
+            try:
+                st = os.stat(full)
+                items.append({"name": entry, "dir": os.path.isdir(full), "size": st.st_size,
+                              "mtime": st.st_mtime})
+            except Exception:
+                continue
+    except Exception:
+        log.exception("list_directory failed")
+        return None
+    relpath = os.path.relpath(path, home_root()).replace("\\", "/")
+    if relpath == ".":
+        relpath = ""
+    parent = "" if not relpath else os.path.dirname(relpath).replace("\\", "/")
+    return {"path": relpath, "parent": parent, "abs": path, "items": items}
+
+def safe_filename(name):
+    """Strip any directory part and dodgy characters from an uploaded filename."""
+    name = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    name = re.sub(r'[^A-Za-z0-9._ ()\-]', '_', name).strip(". ")
+    return name or ("file-%s.bin" % secrets.token_hex(4))
+
+def save_uploaded_file(storage, folder=None):
+    """Store a file sent from the tablet into the PC's PhoneRemote folder (#25)."""
+    name = safe_filename(getattr(storage, "filename", ""))
+    target_dir = inbox_dir() if folder is None else folder
+    dest = os.path.join(target_dir, name)
+    base, ext = os.path.splitext(name)
+    n = 1
+    while os.path.exists(dest):            # never overwrite an existing file
+        dest = os.path.join(target_dir, "%s (%d)%s" % (base, n, ext))
+        n += 1
+    storage.save(dest)
+    size = os.path.getsize(dest)
+    return dest, size
+
+def human_size(n):
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%.0f %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "?"
 
 # ---------------------------------------------------------------- device types & modes (#23)
 VALID_DEVICE_TYPES = ("phone", "tablet", "desktop")
@@ -1316,6 +1507,11 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 
 <!-- TABLET MODE (#24): the tablet IS a screen. No text box, no Send button, no key rows.
      Type on its keyboard and it goes straight to the PC, exactly like a real computer. -->
+<div id="shareBanner" style="display:none;position:fixed;left:10px;right:10px;top:10px;z-index:6;
+  background:#0d1a12;border:1px solid #00ff88;border-radius:10px;padding:12px;font-size:13px;color:#ddd">
+<div id="shareTxt" style="word-break:break-word"></div>
+<div class="row" style="margin-top:8px" id="shareBtns"></div>
+</div>
 <div id="tabletPane">
 <div id="tabletHint"><span id="directDot"></span><span id="tabletHintTxt">⌨️ type — it goes straight to the PC</span></div>
 <button id="tabletGear" onclick="openSettingsTab()" aria-label="Settings">⚙</button>
@@ -1491,13 +1687,39 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <p style="font-size:11px;color:#888;margin:0 0 6px">Pick which of the PC's screens this device shows. Tapping the screen puts the mouse on <i>that</i> display, so you can drag your mouse onto the tablet and work there.</p>
 <div id="monList" class="modeBtns"></div>
 <p style="font-size:11px;color:#666;margin-top:6px" id="monInfo"></p>
-<details style="margin-top:6px"><summary style="font-size:11px;color:#666;min-height:32px">Only one display? Add a new screen for the tablet</summary>
-<p style="font-size:11px;color:#888">Windows needs an extra display before the tablet can be <i>extra</i> space (instead of showing the same screen again):</p>
-<p style="font-size:11px;color:#888">1. Install a virtual display driver on the PC — e.g. the free <b>Parsec VDD</b>, or <b>spacedesk</b> — then press “Rescan displays”.</p>
-<p style="font-size:11px;color:#888">2. Or plug in a second monitor / use a HDMI dummy plug.</p>
-<p style="font-size:11px;color:#888">The new screen appears here as “Display 2”; pick it and the tablet becomes that screen.</p>
+<details style="margin-top:6px" id="vddHelp"><summary style="font-size:11px;color:#666;min-height:32px">Only one display? Make the tablet a real second screen (no extra hardware)</summary>
+<p style="font-size:11px;color:#0f8"><b>You do not need to buy a monitor.</b> A small free program adds an extra screen to Windows <i>in software</i>, and your tablet shows it over the Wi‑Fi you already have.</p>
+<p style="font-size:11px;color:#888"><b>1.</b> On the PC, install the free <b>Parsec VDD</b> virtual display driver (open it with the button below). A restart may be needed.</p>
+<p style="font-size:11px;color:#888"><b>2.</b> Press <b>🔄 Rescan displays</b>. “Display 2” appears in the list above.</p>
+<p style="font-size:11px;color:#888"><b>3.</b> Pick Display 2 — the tablet <i>is</i> that screen. Now drag any window (a browser, a folder…) off the PC screen onto the tablet, exactly like a real second monitor, and work on it with the tablet's keyboard.</p>
+<p style="font-size:11px;color:#666">Everything stays on your local Wi‑Fi network.</p>
+<div class="updBtns">
+<button class="b g" onclick="pcHelper('virtual_display_page')">⬇️ Open the free driver page on the PC</button>
+<button class="b gr" onclick="pcHelper('display_settings')">🖥️ Open Windows display settings</button>
+</div>
 <button class="b gr" style="width:100%;margin-top:6px" onclick="loadMonitors()">🔄 Rescan displays</button>
 </details>
+</div>
+<div class="sec"><h3>🔗 Share between the PC and this device</h3>
+<p style="font-size:11px;color:#888;margin:0 0 6px">Everything here stays on your own Wi‑Fi network — nothing goes to the internet.</p>
+<div class="row"><input id="shareIn" placeholder="Paste a link or text to send to the other devices" aria-label="Text or link to share" style="flex:1;padding:10px;border-radius:8px;background:#1a1a1a;color:#fff;border:1px solid #444;font-size:13px;min-height:44px">
+<button class="b g" onclick="sendShare()">Send</button></div>
+<div class="updBtns">
+<button class="b bl" onclick="pullClipboard()">📋 Get PC clipboard</button>
+<button class="b gr" onclick="sendToPcClipboard()">📋 Put text on PC clipboard</button>
+</div>
+<p style="font-size:11px;color:#666;margin-top:6px">On the PC you can press <b>Ctrl+Alt+P</b> (or right‑click the tray icon → <i>Send clipboard to tablet</i>) and the page you just copied appears here by itself.</p>
+<div class="setRow" style="margin-top:8px"><div><div class="setLabel">Open shared links automatically</div><div class="setDesc">Open the page as soon as the PC sends it</div></div>
+<label class="toggle"><input type="checkbox" id="autoOpenChk" onchange="setSetting('auto_open_shared_links',this.checked)" aria-label="Open shared links automatically"><span class="slider"></span></label></div>
+</div>
+<div class="sec"><h3>📁 Files between the PC and this device</h3>
+<div class="updBtns">
+<button class="b g" onclick="document.getElementById('fileIn').click()">⬆️ Send files to the PC</button>
+<button class="b bl" onclick="browseFiles('')">⬇️ Get files from the PC</button>
+</div>
+<input id="fileIn" type="file" multiple style="display:none" onchange="uploadFiles(this.files)">
+<p style="font-size:11px;color:#666;margin-top:6px" id="fileInfo">Files you send are saved in the PC's <b>PhoneRemote</b> folder inside Downloads.</p>
+<div id="fileList" style="max-height:45vh;overflow-y:auto;margin-top:6px"></div>
 </div>
 <div class="sec"><h3>🟢 Connected right now</h3>
 <div id="devList2"></div>
@@ -1751,6 +1973,8 @@ function loadSettings(){
         loadConnected();
         loadMonitors();
         applyView();
+        const ao=document.getElementById('autoOpenChk');
+        if(ao)ao.checked=!!d.auto_open_shared_links;
         const lr=document.getElementById('localResInfo');
         if(lr)lr.innerText=localRes?('This device: '+localRes):'Uses the PC default ('+(d.resolution||'480p')+').';
     }).catch(()=>{});
@@ -1857,11 +2081,119 @@ function loadMonitors(){
         updateTabletHint();
     }).catch(()=>{});
 }
+function pcHelper(app){
+    P('/api/launch',{app:app}).then(r=>r.json()).then(d=>{
+        document.getElementById('st').innerText=d.ok?'Opened on the PC':(d.error||'Could not open it');
+        const i=document.getElementById('monInfo');
+        if(i&&d.ok)i.innerText='Opened on the PC — follow the steps, then press “Rescan displays”.';
+    }).catch(()=>{});
+}
 function setMonitor(i){
     localMon=parseInt(i,10)||1;localStorage.setItem('pcr_monitor',String(localMon));
     loadMonitors();updateTabletHint();
     P('/api/device',{device_type:deviceKind,mode:viewMode,monitor:localMon}).then(r=>r.json()).then(()=>{
         document.getElementById('st').innerText='This device is Display '+localMon;
+    }).catch(()=>{});
+}
+// ================= sharing + files, PC <-> device over the local network (#25)
+let lastShareTs=0, shareSeen={};
+function pollInbox(){
+    if(!ok)return;
+    G('/api/inbox?since='+lastShareTs).then(r=>r.json()).then(d=>{
+        (d.items||[]).forEach(showShare);
+        if(d.auto_open)window._autoOpen=true;
+    }).catch(()=>{});
+}
+function showShare(it){
+    if(!it||shareSeen[it.id])return;
+    shareSeen[it.id]=1;
+    if(it.ts>lastShareTs)lastShareTs=it.ts;
+    const box=document.getElementById('shareBanner'), txt=document.getElementById('shareTxt'), btns=document.getElementById('shareBtns');
+    if(!box)return;
+    if(it.type==='url'){
+        const u=it.value.startsWith('http')?it.value:'https://'+it.value;
+        txt.innerHTML='🔗 <b>From the PC:</b> '+esc(it.value);
+        btns.innerHTML=`<a class="b g" style="flex:2;text-decoration:none;line-height:34px" href="${esc(u)}" target="_blank" rel="noopener">Open on this device</a>
+        <button class="b gr" onclick="copyText('${esc(it.value)}')">Copy</button>
+        <button class="b gr" onclick="dismissShare('${esc(it.id)}')">✕</button>`;
+        if(window._autoOpen){try{window.open(u,'_blank','noopener')}catch(e){}}
+    }else if(it.type==='file'){
+        const link='/api/files/download?path='+encodeURIComponent(it.value);
+        txt.innerHTML='📁 <b>File from the PC:</b> '+esc(it.name||it.value)+(it.size?' ('+esc(hsz(it.size))+')':'');
+        btns.innerHTML=`<a class="b g" style="flex:2;text-decoration:none;line-height:34px" href="${link}" download>Download</a>
+        <button class="b gr" onclick="dismissShare('${esc(it.id)}')">✕</button>`;
+    }else{
+        txt.innerHTML='📋 <b>From the PC:</b> '+esc(it.value.slice(0,400));
+        btns.innerHTML=`<button class="b g" style="flex:2" onclick="copyText(${JSON.stringify(it.value)})">Copy</button>
+        <button class="b gr" onclick="dismissShare('${esc(it.id)}')">✕</button>`;
+    }
+    box.style.display='block';
+    if(it.type!=='file'){try{navigator.clipboard&&navigator.clipboard.writeText(it.value)}catch(e){}}
+}
+function dismissShare(id){
+    document.getElementById('shareBanner').style.display='none';
+    P('/api/inbox/ack',{id:id}).catch(()=>{});
+}
+function copyText(t){
+    try{navigator.clipboard.writeText(t);document.getElementById('shareTxt').innerHTML='✅ Copied'}catch(e){}
+}
+function hsz(n){const u=['B','KB','MB','GB'];let i=0;n=Number(n)||0;while(n>=1024&&i<3){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]}
+function sendShare(){
+    const v=document.getElementById('shareIn').value.trim();
+    if(!v)return;
+    const type=/^(https?:\/\/|www\.)\S+$/i.test(v)?'url':'text';
+    P('/api/share',{type:type,value:v,source:deviceName||'device'}).then(r=>r.json()).then(d=>{
+        if(d.ok){document.getElementById('shareIn').value='';document.getElementById('st').innerText='Sent to the other devices'}
+    }).catch(()=>{});
+}
+function pullClipboard(){
+    G('/api/clipboard').then(r=>r.json()).then(d=>{
+        if(!d.ok||!d.text){document.getElementById('fileInfo').innerText='The PC clipboard is empty.';return}
+        showShare({id:'local'+Date.now(),type:d.is_url?'url':'clipboard',value:d.text,ts:Date.now()/1000});
+    }).catch(()=>{});
+}
+function sendToPcClipboard(){
+    const v=document.getElementById('shareIn').value.trim()||document.getElementById('t').value;
+    if(!v){document.getElementById('fileInfo').innerText='Type something in the box first.';return}
+    P('/api/clipboard',{text:v}).then(r=>r.json()).then(d=>{
+        document.getElementById('fileInfo').innerText=d.ok?'✅ Copied to the PC clipboard.':'Could not set the clipboard.';
+    }).catch(()=>{});
+}
+function uploadFiles(files){
+    if(!files||!files.length)return;
+    const info=document.getElementById('fileInfo');
+    const fd=new FormData();
+    for(let i=0;i<files.length;i++)fd.append('file',files[i]);
+    info.innerText='Sending '+files.length+' file(s)…';
+    fetch('/api/files/upload',{method:'POST',headers:{'X-Auth-Token':authToken},body:fd})
+    .then(r=>r.json()).then(d=>{
+        info.innerText=d.ok?('✅ '+d.msg):('⚠️ '+(d.error||'Upload failed'));
+        document.getElementById('fileIn').value='';
+    }).catch(()=>{info.innerText='⚠️ Upload failed'});
+}
+function browseFiles(path){
+    const c=document.getElementById('fileList');
+    c.innerHTML='<p style="font-size:12px;color:#666">Loading…</p>';
+    G('/api/files?path='+encodeURIComponent(path||'')).then(r=>r.json()).then(d=>{
+        if(!d.ok){c.innerHTML='<p style="font-size:12px;color:#ff3b30">'+esc(d.error||'Not allowed')+'</p>';return}
+        let h='<div class="updBtns">';
+        if(d.path)h+=`<button class="b gr" onclick="browseFiles('${esc(d.parent)}')">⬆️ Up</button>`;
+        h+=`<button class="b gr" onclick="browseFiles('')">🏠 Home</button></div>`;
+        h+='<p style="font-size:11px;color:#666;word-break:break-all">\uD83D\uDCC1 /'+esc(d.path)+'</p>';
+        if(!d.items.length)h+='<p style="font-size:12px;color:#555">Empty folder</p>';
+        h+=d.items.map(f=>{
+            const full=(d.path?d.path+'/':'')+f.name;
+            if(f.dir)return `<div class="devRow"><div class="devName">📁 ${esc(f.name)}</div><button class="b bl" onclick="browseFiles('${esc(full)}')">Open</button></div>`;
+            return `<div class="devRow"><div class="devName">📄 ${esc(f.name)}<div class="devMeta">${esc(hsz(f.size))}</div></div>
+            <a class="b g" style="text-decoration:none;line-height:34px" href="/api/files/download?path=${encodeURIComponent(full)}" download>Save</a>
+            <button class="b bl" onclick="offerFile('${esc(full)}','${esc(f.name)}')">Send</button></div>`;
+        }).join('');
+        c.innerHTML=h;
+    }).catch(()=>{c.innerHTML='<p style="font-size:12px;color:#ff3b30">Could not read the PC</p>'});
+}
+function offerFile(path,name){
+    P('/api/files/send',{path:path}).then(r=>r.json()).then(d=>{
+        document.getElementById('fileInfo').innerText=d.ok?('✅ '+name+' offered to your devices'):('⚠️ '+(d.error||'Failed'));
     }).catch(()=>{});
 }
 function setLocalRes(r){
@@ -1957,7 +2289,7 @@ function sendT2(){
     P('/api/type',{text:v}).then(()=>{document.getElementById('st').innerText='Sent!';document.getElementById('t2').value=''});
 }
 function sendCtrlAltDel(){P('/api/combo',{combo:'ctrl_shift_esc'}).then(()=>document.getElementById('st').innerText='Task Manager')}
-function startScr(){rScr();scrT=setInterval(rScr,800)}
+function startScr(){rScr();scrT=setInterval(rScr,800);setInterval(pollInbox,2500);pollInbox()}
 function rScr(){
     if(!ok)return;
     fetch(screenUrl(),{headers:{'X-Auth-Token':authToken}}).then(r=>r.json()).then(d=>{
@@ -2350,6 +2682,128 @@ def api_setting():
             set_auto_start(v)
     return jsonify(ok=True)
 
+# ---------------- sharing: websites, text and clipboard between PC and tablet (#25)
+@app.route("/api/clipboard", methods=["GET", "POST"])
+@require_auth
+def api_clipboard():
+    """Read the PC clipboard, or put text on it (and optionally paste) (#25)."""
+    if request.method == "POST":
+        d = get_json_safe()
+        text = str(d.get("text", ""))[:MAX_SHARE_LEN]
+        if not text:
+            return jsonify(ok=False, error="Nothing to send"), 400
+        ok = pc_clipboard_set(text)
+        if d.get("paste"):
+            try:
+                instant_paste(text)
+            except Exception:
+                log.exception("clipboard paste failed")
+        save_history(text[:200], "clipboard")
+        return jsonify(ok=ok, msg="Copied to the PC clipboard")
+    text = pc_clipboard_get()
+    return jsonify(ok=True, text=text, is_url=looks_like_url(text))
+
+@app.route("/api/share", methods=["POST"])
+@require_auth
+def api_share():
+    """
+    Queue something for the other devices (#25). Used from the PC (hotkey/tray/CLI) and
+    from a device that wants to hand a link or text to the others.
+    """
+    d = get_json_safe()
+    kind = d.get("type") or ("url" if looks_like_url(d.get("value")) else "text")
+    item = add_share(kind, d.get("value"), name=d.get("name"), source=d.get("source", "device"))
+    if not item:
+        return jsonify(ok=False, error="Nothing to share"), 400
+    return jsonify(ok=True, item=item)
+
+@app.route("/api/share/clipboard", methods=["POST"])
+@require_auth
+def api_share_clipboard():
+    """Send whatever is on the PC clipboard (usually a copied web address) to the tablet (#25)."""
+    item = share_pc_clipboard()
+    if not item:
+        return jsonify(ok=False, error="The PC clipboard is empty"), 400
+    return jsonify(ok=True, item=item)
+
+@app.route("/api/inbox")
+@require_auth
+def api_inbox():
+    """Things pushed from the PC that this device has not seen yet (#25)."""
+    try:
+        since = float(request.args.get("since", 0) or 0)
+    except (TypeError, ValueError):
+        since = 0
+    return jsonify(ok=True, items=pending_shares(since), auto_open=settings.get("auto_open_shared_links", False))
+
+@app.route("/api/inbox/ack", methods=["POST"])
+@require_auth
+def api_inbox_ack():
+    d = get_json_safe()
+    if d.get("all"):
+        clear_share(clear_all=True)
+        return jsonify(ok=True, items=[])
+    clear_share(d.get("id"))
+    return jsonify(ok=True)
+
+# ---------------- files: transfer between the PC and the tablet (#25)
+@app.route("/api/files")
+@require_auth
+def api_files():
+    """Browse the PC's home folder from the tablet (#25)."""
+    listing = list_directory(request.args.get("path", ""))
+    if listing is None:
+        return jsonify(ok=False, error="Folder not found or not allowed"), 404
+    return jsonify(ok=True, **listing, inbox=inbox_dir(), home=home_root())
+
+@app.route("/api/files/download")
+@require_auth
+def api_files_download():
+    """Download a file from the PC onto the tablet (#25)."""
+    path = safe_path(request.args.get("path", ""))
+    if not path or not os.path.isfile(path):
+        return jsonify(ok=False, error="File not found or not allowed"), 404
+    if os.path.getsize(path) > MAX_FILE_BYTES:
+        return jsonify(ok=False, error="File is larger than %s" % human_size(MAX_FILE_BYTES)), 400
+    log.info("File sent to a device: %s", path)
+    return send_file(path, as_attachment=True, download_name=os.path.basename(path))
+
+@app.route("/api/files/upload", methods=["POST"])
+@require_auth
+def api_files_upload():
+    """Files sent from the tablet are saved on the PC (#25)."""
+    files = request.files.getlist("file") or ([request.files["file"]] if "file" in request.files else [])
+    if not files:
+        return jsonify(ok=False, error="No file received"), 400
+    saved = []
+    for f in files[:20]:
+        try:
+            f.seek(0, os.SEEK_END); size = f.tell(); f.seek(0)
+            if size > MAX_FILE_BYTES:
+                return jsonify(ok=False, error="%s is larger than %s" % (f.filename, human_size(MAX_FILE_BYTES))), 400
+            dest, real_size = save_uploaded_file(f)
+            saved.append({"name": os.path.basename(dest), "path": dest, "size": real_size})
+            log.info("File received from a device: %s (%s)", dest, human_size(real_size))
+            save_history(os.path.basename(dest), "file in")
+        except Exception:
+            log.exception("upload failed")
+            return jsonify(ok=False, error="Could not save the file"), 500
+    return jsonify(ok=True, saved=saved, folder=inbox_dir(),
+                   msg="Saved %d file(s) to %s" % (len(saved), inbox_dir()))
+
+@app.route("/api/files/send", methods=["POST"])
+@require_auth
+def api_files_send():
+    """Offer a PC file to the connected devices, ready to download (#25)."""
+    path = safe_path(get_json_safe().get("path", ""))
+    if not path or not os.path.isfile(path):
+        return jsonify(ok=False, error="File not found or not allowed"), 404
+    item = add_share("file", os.path.relpath(path, home_root()).replace("\\", "/"),
+                     name=os.path.basename(path), size=os.path.getsize(path))
+    if not item:
+        return jsonify(ok=False, error="Could not queue that file"), 400
+    return jsonify(ok=True, item=item)
+
 @app.route("/api/type", methods=["POST"])
 @require_auth
 def api_type():
@@ -2582,6 +3036,25 @@ def run_flask(host='0.0.0.0', port=5000):
     except Exception:
         log.exception("Flask failed to start (port %s in use?)", port)
 
+def run_share_hotkey():
+    """
+    Ctrl+Alt+P on the PC sends whatever is on the clipboard (a web address you just copied)
+    straight to the tablet, where it opens — so you can pull a page from the PC to the tablet
+    without touching the tablet (#25).
+    """
+    if not HAS_INPUT or not settings.get("share_hotkey", True):
+        return
+    try:
+        from pynput import keyboard as pynput_kb
+        def _send():
+            item = share_pc_clipboard()
+            if item:
+                log.info("Clipboard pushed to devices via hotkey (%s)", item["type"])
+        with pynput_kb.GlobalHotKeys({"<ctrl>+<alt>+p": _send}) as h:
+            h.join()
+    except Exception:
+        log.exception("Share hotkey unavailable (continuing without it)")
+
 def run_tray():
     try:
         import pystray
@@ -2597,8 +3070,12 @@ def run_tray():
                 webbrowser.open(f"http://{SERVER_IP}:5000")
             except Exception:
                 log.exception("tray open failed")
+        def on_send_clipboard(i, _):
+            item = share_pc_clipboard()
+            log.info("Tray: clipboard %s", "sent to devices" if item else "was empty")
         menu = pystray.Menu(
             pystray.MenuItem("Open", on_open),
+            pystray.MenuItem("Send clipboard to tablet", on_send_clipboard),
             pystray.MenuItem(f"PIN: {PIN}", lambda: None, enabled=False),
             pystray.MenuItem("Quit", on_quit))
         pystray.Icon("PR", icon_img, "Phone Remote", menu).run()
@@ -2617,6 +3094,9 @@ def parse_args(argv=None):
     p.add_argument('--update', action='store_true', help='Download the newest version from GitHub, install it and exit')
     p.add_argument('--list-devices', action='store_true', help='List trusted devices and exit')
     p.add_argument('--forget-device', default=None, metavar='ID', help='Revoke a trusted device by id (or "all")')
+    p.add_argument('--send', default=None, metavar='URL_OR_TEXT', help='Send a link or text to connected devices and exit')
+    p.add_argument('--send-clipboard', action='store_true', help='Send the PC clipboard to connected devices and exit')
+    p.add_argument('--send-file', default=None, metavar='PATH', help='Offer a file to connected devices and exit')
     return p.parse_args(argv)
 
 def run_cli_command(args):
@@ -2636,6 +3116,24 @@ def run_cli_command(args):
         else:
             ok = revoke_trusted_device(args.forget_device)
             print("Removed." if ok else "No trusted device with that id (use --list-devices).")
+        return True
+    if args.send:
+        kind = "url" if looks_like_url(args.send) else "text"
+        item = add_share(kind, args.send, source="pc")
+        print("Sent to connected devices:", item["value"] if item else "nothing to send")
+        return True
+    if args.send_clipboard:
+        item = share_pc_clipboard()
+        print("Sent clipboard to connected devices." if item else "The PC clipboard is empty.")
+        return True
+    if args.send_file:
+        path = safe_path(args.send_file)
+        if not path or not os.path.isfile(path):
+            print("File not found (must be inside your home folder):", args.send_file)
+            return True
+        add_share("file", os.path.relpath(path, home_root()).replace("\\", "/"),
+                  name=os.path.basename(path), size=os.path.getsize(path))
+        print("Offered to connected devices:", os.path.basename(path))
         return True
     if args.check_update:
         info = check_for_update()
@@ -2678,6 +3176,7 @@ def main():
     log.info("Phone Remote v%s starting. URLs: %s", VERSION, urls)
 
     threading.Thread(target=monitor_connection, daemon=True).start()
+    threading.Thread(target=run_share_hotkey, daemon=True).start()
     threading.Thread(target=run_flask, args=(args.host, args.port), daemon=True).start()
     time.sleep(2)
     if settings.get("background_mode", True) and not args.no_tray:
