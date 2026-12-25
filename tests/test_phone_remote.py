@@ -1642,8 +1642,8 @@ def test_device_first_contact_is_logged_once(caplog):
 def test_cursor_is_big_and_high_contrast(client):
     """An 18px white arrow disappears on white web pages — the PC mouse must be obvious (#32)."""
     body = client.get("/").data.decode("utf-8")
-    assert "#pcCursor{position:absolute;width:26px;height:26px" in body
-    assert 'width="26" height="26"' in body
+    assert "#pcCursor{position:absolute;width:20px;height:20px" in body  # 26px felt a bit big (#35)
+    assert 'width="20" height="20"' in body
 
 def test_tablet_frame_gap_is_tight_but_still_sequential(client):
     """120ms of dead pause was pure lag once the onload gate existed (#32)."""
@@ -1714,3 +1714,52 @@ def test_startup_heartbeat_and_decline_popup_present():
     src = io.open(pr.__file__, encoding="utf-8").read()
     assert "starting (admin=%s)" in src
     assert '_warn_user("Phone Remote needs administrator permission"' in src
+
+
+def test_cap_screen_reuses_one_grab_for_all_devices(monkeypatch):
+    """One grab per freshness window serves every device (#35)."""
+    grabs = []
+    class FakeImg:
+        size = (10, 10); bgra = b"\x00" * 300
+    class FakeSct:
+        monitors = [None, {"left": 0, "top": 0, "width": 10, "height": 10}]
+        def grab(self, m): grabs.append(m); return FakeImg()
+    monkeypatch.setattr(pr, "HAS_SCREEN", True)
+    monkeypatch.setattr(pr, "_get_sct", lambda: FakeSct())
+    monkeypatch.setattr(pr, "Image", type("I", (), {"frombytes": staticmethod(lambda *a, **k: type("P", (), {"thumbnail": lambda self, sz: None, "save": lambda self, b, **k: b.write(b"x")})())}), raising=False)
+    pr._frame_raw.pop(1, None)
+    for k in [k for k in pr._frame_enc if k[0] == 1]:
+        del pr._frame_enc[k]
+    a = pr.cap_screen("480p", 1); b = pr.cap_screen("480p", 1)
+    assert len(grabs) == 1 and a == b == "eA=="
+    seq, ts, size0, bgra = pr._frame_raw[1]
+    pr._frame_raw[1] = (seq, 0.0, size0, bgra)   # expire the cached frame
+    c = pr.cap_screen("480p", 1)
+    assert len(grabs) == 2 and c == "eA=="
+
+
+def test_list_monitors_uses_cache(monkeypatch):
+    """The display list is cached — no fresh mss session per frame (#35)."""
+    made = []
+    class FakeSct:
+        monitors = [None, {"left": 0, "top": 0, "width": 1920, "height": 1080},
+                    {"left": 1920, "top": 0, "width": 1280, "height": 800}]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def fake_mss():
+        made.append(1); return FakeSct()
+    monkeypatch.setattr(pr, "HAS_SCREEN", True)
+    monkeypatch.setattr(pr, "mss", type("M", (), {"mss": staticmethod(fake_mss)}), raising=False)
+    pr._mons_cache["out"] = None; pr._mons_cache["ts"] = 0.0
+    a = pr.list_monitors(); b = pr.list_monitors()
+    pr._mons_cache["out"] = None; pr._mons_cache["ts"] = 0.0
+    assert len(made) == 1 and a == b and [m["index"] for m in a] == [1, 2]
+
+
+def test_v615_performance_source_guards():
+    """#35: shared frame cache, coalesced mouse moves, smaller cursor, quick display buttons."""
+    src = io.open(pr.__file__, encoding="utf-8").read()
+    assert "FRAME_FRESH" in src and "_frame_raw" in src and "_frame_enc" in src
+    assert "pendDx" in src and "moveFlush" in src
+    assert "#pcCursor{position:absolute;width:20px;height:20px" in src
+    assert 'id="monBtns"' in src and "mons.length>1?'flex':'none'" in src
