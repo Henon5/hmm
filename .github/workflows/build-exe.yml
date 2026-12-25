@@ -75,6 +75,7 @@ jobs:
           $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
           $built = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
           Write-Host "PhoneRemote.exe SHA256=$h SIZE_BYTES=$($f.Length) BUILT_AT_UTC=$built COMMIT=${{ github.sha }}"
+          Write-Host "::notice title=PhoneRemote.exe identity::SHA256=$h SIZE_BYTES=$($f.Length) BUILT_AT_UTC=$built COMMIT=${{ github.sha }}"
           @{
             file = "PhoneRemote.exe"
             sha256 = $h
