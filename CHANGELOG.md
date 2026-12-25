@@ -1,5 +1,16 @@
 # Changelog
 
+## 6.8 — 2026-12-25
+
+### Lossless code transfer with verification (#29)
+- **Exact-fidelity handling:** code moved between devices/AIs is never normalized, smart-quoted, entity-decoded or silently truncated — indentation, tabs, trailing spaces, blank lines, CRLF vs LF, symbols (`< > &`, quotes, backticks) and non-ASCII text survive byte-for-byte.
+- **Fingerprint everywhere it matters:** `POST /api/code/fingerprint` and every transfer response report `sha256`, `byte_length`, `line_count` and `line_ending`, so a mismatch is caught immediately instead of two different files being merged silently.
+- **Chunked/Telegram reassembly:** `POST /api/code/chunk` accepts JSON chunks or pasted `[[PART n/total | id=... | bytes=... | sha256=...]] ... [[END_PART]]` envelopes (raw or `encoding=b64`), in any order. `POST /api/code/assemble` joins them only when every part `1..total` is present and (if given) `total_sha256` matches; otherwise it refuses with the exact missing part numbers and keeps the parts. Corrupt checksums, wrong byte lengths, conflicting duplicate parts and truncated envelopes (missing `[[END_PART]]`) get clear 400/409 errors — never a 500, never a partial write.
+- **Settings → 📋 Code transfers (lossless)** provides the same flow in the UI: paste, Fingerprint, Add chunk(s), Assemble, Copy result.
+- **Manual code-paste updates are byte-exact now:** installing pasted `PhoneRemote.py` source writes binary bytes (no Windows newline translation) and logs the installed file's sha256/bytes/lines in the PC window.
+- **`verify_code.py`** ships with the repo: `python verify_code.py original.py pasted.py` prints size/lines/line-endings/sha256 for both files and exits 0 only on an exact match.
+
+
 ## 6.7 — 2026-12-25
 
 ### Android tablet: physical keyboard now types directly, with no text box (#28)
