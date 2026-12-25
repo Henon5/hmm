@@ -48,7 +48,7 @@ import py_compile
 import traceback
 from collections import defaultdict
 
-VERSION = "6.15"
+VERSION = "6.16"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -165,6 +165,20 @@ def ensure_admin():
         raise
     except Exception:
         log.exception("ensure_admin failed (continuing without elevation)")
+
+def firewall_rule_exists():
+    """True/False whether our inbound firewall rule is present; None when it cannot be told (#36)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        r = subprocess.run(['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=PhoneRemote'],
+                           capture_output=True, creationflags=0x08000000, timeout=10)
+        out = (r.stdout or b'').decode(errors='ignore').lower()
+        if 'no rules' in out or 'not found' in out:
+            return False
+        return 'phoneremote' in out
+    except Exception:
+        return None
 
 def add_firewall_rule(port=5000):
     """Allow inbound TCP on Private+Public profiles (fixes Public Wi-Fi blocking)."""
@@ -1785,7 +1799,7 @@ def instant_paste(text):
 # results cached per frame. Before this, each device poll (~30/s) grabbed,
 # converted, resized and JPEG-encoded the whole screen again — with two or three
 # devices a small laptop melted down (lag, screen flicker, crashes).
-FRAME_FRESH = 0.05  # ~20 grabs/sec/monitor max, however many devices are watching
+FRAME_FRESH = 0.04  # ~25 grabs/sec/monitor max, however many devices are watching
 _frame_lock = threading.Lock()
 _frame_raw = {}     # mon_idx -> (seq, monotonic_ts, size, bgra bytes)
 _frame_enc = {}     # (mon_idx, seq, size, qual) -> base64 JPEG str
@@ -1975,7 +1989,7 @@ body{font-family:-apple-system,system-ui,sans-serif;background:#000;color:#fff;m
 #pinE{color:#ff3b30;margin-top:8px;display:none}
 #main{display:none}
 #mir{width:100%;background:#111;position:relative;border-bottom:2px solid #00ff88;min-height:60px;overflow:hidden}
-#sImg{width:100%;display:block;transition:all .3s;object-fit:contain;touch-action:none;cursor:pointer}
+#sImg{width:100%;display:block;background:#000;transition:all .3s;object-fit:contain;touch-action:none;cursor:pointer}
 #mLbl{position:absolute;top:4px;left:6px;background:#000a;padding:2px 6px;border-radius:4px;font-size:10px;color:#00ff88;z-index:2}
 #mTap{position:absolute;bottom:4px;right:6px;background:#000a;padding:2px 6px;border-radius:4px;font-size:10px;color:#ff9500;z-index:2}
 #mFps{position:absolute;top:4px;right:6px;background:#000a;padding:2px 6px;border-radius:4px;font-size:9px;color:#555;z-index:2}
@@ -2200,6 +2214,17 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <button id="mFull" onclick="goFull()" aria-label="Fullscreen">⛶ Full</button>
 <div id="mTap">👆 Tap to click · Drag to move</div>
 <img id="sImg" src="" alt="PC screen mirror">
+<div id="connOverlay" style="display:none;position:fixed;inset:0;background:rgba(10,10,16,.92);z-index:60;align-items:center;justify-content:center;padding:18px">
+<div style="max-width:540px;background:#171724;color:#eee;border:2px solid #ff9f0a;border-radius:14px;padding:20px 22px;font-size:16px;line-height:1.55">
+<b style="font-size:20px">📵 Can't reach the PC</b><br>
+This tablet is not getting a connection to Phone Remote on the PC. It keeps retrying by itself — meanwhile check:<br><br>
+1️⃣ The tablet is on the <b>exact same Wi-Fi name</b> as the PC (not a _Guest or _5G variant)<br>
+2️⃣ <b>Mobile data OFF</b> on the tablet (Android often switches to mobile data when Wi-Fi has no internet — then it cannot see the PC)<br>
+3️⃣ <b>VPN off</b> on the tablet<br>
+4️⃣ Phone Remote is <b>open on the PC</b> — and the PC window's Firewall line should say "allowed"<br>
+5️⃣ Router setting <b>"AP / client isolation"</b> must be OFF (router admin page → Wireless settings)<br><br>
+Fix the item above and wait a few seconds — this panel disappears by itself when the PC is reachable again.
+</div></div>
 <div id="cursorLayer"><div id="pcCursor"><svg width="20" height="20" viewBox="0 0 18 18"><path d="M2 1 L2 14 L5.5 10.8 L8 16 L10.4 15 L8 9.8 L13 9.6 Z" fill="#fff" stroke="#000" stroke-width="1.6"/></svg></div></div>
 <div id="noS">Screen loading...</div>
 <div id="tapRipple"></div>
@@ -3256,6 +3281,7 @@ setTimeout(checkPageVersion,1500);
 // A fixed timer let slow Wi-Fi pile requests on top of each other, so frames arrived
 // out of order and the picture flickered. This can never overlap.
 let scrBusy=false, scrTimer=null, scrGen=0, scrSeq=0;
+let scrFail=0;   // consecutive failed screen fetches -> "Can't reach the PC" panel (#36)
 function frameGap(){return viewKind==='tablet'?30:350}   // tight: onload gate already prevents overlap (#32)
 function restartScreenLoop(){
     scrGen++;scrSeq++;                            // drop any frame still in flight (#28, #30)
@@ -3280,6 +3306,7 @@ function rScr(){
     scrTimer=setTimeout(done,4000);                // safety net if a frame/onload never arrives
     fetch(screenUrl(),{headers:{'X-Auth-Token':authToken},cache:'no-store'}).then(r=>r.json()).then(d=>{
         if(gen!==scrGen||seq!==scrSeq)return;      // stale frame (monitor/res changed): drop it (#30)
+        if(scrFail>0){scrFail=0;const _o=document.getElementById('connOverlay');if(_o)_o.style.display='none';}  // PC reachable again (#36)
         if(!d.img){
             document.getElementById('sImg').style.display='none';
             document.getElementById('noS').style.display='block';
@@ -3304,7 +3331,11 @@ function rScr(){
         };
         pre.onerror=()=>{done()};                          // undecodable frame: skip, keep looping
         pre.src='data:image/jpeg;base64,'+d.img;
-    }).catch(()=>{done()});
+    }).catch(()=>{
+        scrFail++;                              // PC unreachable: say so instead of freezing silently (#36)
+        if(scrFail>=3){const _o=document.getElementById('connOverlay');if(_o)_o.style.display='flex';}
+        done();
+    });
 }
 
 // --- Touch / mouse on mirror (#4): tap, drag, pinch-zoom, letterbox-aware coords ---
@@ -4575,6 +4606,11 @@ def main():
     trusted_lbl = tk.Label(pf, text="", font=("Arial", 9, "bold"), bg='#1a1a2e', fg='#00ff88')
     trusted_lbl.pack(pady=(2, 0))
     tk.Label(root, text="✅ Local = auto-connect · No PIN needed", font=("Arial", 10, "bold"), bg='#111', fg='#30d158').pack(pady=(4, 2))
+    _fw = firewall_rule_exists()   # why a same-Wi-Fi tablet might be blocked (#36)
+    if _fw is True:
+        tk.Label(root, text="🛡️ Firewall: allowed — tablets can connect", font=("Arial", 10, "bold"), bg='#111', fg='#30d158').pack(pady=(1, 1))
+    elif _fw is False:
+        tk.Label(root, text="⚠️ Firewall: NOT allowed — tablets may be blocked!\nRight-click PhoneRemote.exe → Run as administrator → Yes (once)", font=("Arial", 10, "bold"), bg='#111', fg='#ff9f0a').pack(pady=(1, 1))
     tk.Label(root, text="Open on any phone (same Wi-Fi or hotspot):", font=("Arial", 11), bg='#111', fg='#888').pack(pady=(4, 2))
     # Show ALL URLs (#1) with copy buttons.
     for url in urls:

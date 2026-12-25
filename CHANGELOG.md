@@ -1,5 +1,18 @@
 # Changelog
 
+## 6.16 — 2026-12-25
+
+### "Same Wi-Fi but no connection" is now explainable at a glance (#36)
+- **Tablet "Can't reach the PC" panel:** when screen fetches fail repeatedly, the tablet now shows a plain-language panel with the checklist that actually fixes this (exact same Wi-Fi name incl. band, **mobile data OFF** — Android silently prefers mobile data when Wi-Fi has no internet, VPN off, app open on PC, router AP/client isolation off). It retries by itself and disappears when the PC is reachable again. Before, failures were silent retries behind a frozen picture.
+- **PC window firewall status:** the tray window now states whether the Windows Firewall rule for Phone Remote is present; if it is missing it says so in orange with the one-time fix (right-click exe → Run as administrator → Yes). A missing rule is the classic reason a same-Wi-Fi tablet is blocked while a hotspot works.
+- **Video:** shared capture raised from ~20 to ~25 fps (still one shared grab for all devices).
+- **Old tablets:** the screen image now sits on a black backing, so frame swaps on slow decoders no longer flash a light background (perceived flicker).
+
+### Still true (by design — being straight about limits)
+- **Sound:** this mirror engine (sequential JPEG over HTTP) has no audio track and cannot carry PC sound to the tablet. PC audio still plays from the PC speakers as normal. Carrying sound would mean a different streaming engine (WebRTC/H.264) — a future major version, not a patch.
+- **Mouse "lag" on old tablets** is mostly picture delay: the tap lands instantly, but an old tablet takes a few hundred ms to decode the returning picture. Picture quality → **Smooth** and sitting near the router helps the most.
+
+
 ## 6.15 — 2026-12-25
 
 ### Several devices at once no longer melt the PC (#35)
