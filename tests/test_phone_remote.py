@@ -785,7 +785,7 @@ def test_desktop_bounds_covers_all_displays(monkeypatch):
     assert b["width"] == 1920 + 1280 and b["height"] == 1080     # display 2 sits inside vertically
 
 def test_api_monitors_requires_auth_and_lists(client, monkeypatch):
-    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "list_monitors", lambda force=False: DUAL)
     assert client.get("/api/monitors").status_code == 401
     d = client.get("/api/monitors", headers={"X-Auth-Token": pr.issue_token()}).get_json()
     assert d["ok"] and len(d["monitors"]) == 2 and "720p" in d["resolutions"]
@@ -1786,3 +1786,51 @@ def test_conn_overlay_and_black_backing_present(client):
     assert 'id="connOverlay"' in body and "Can't reach the PC" in body and "Mobile data OFF" in body
     assert "#sImg{width:100%;display:block;background:#000" in body
     assert "scrFail++" in body and "scrFail>=3" in body
+
+
+def test_frame_bytes_and_binary_endpoint(client, monkeypatch):
+    """Binary JPEG endpoint serves the same shared cache (#37)."""
+    seen = {}
+    def fake_bytes(res=None, monitor=None):
+        seen["res"], seen["monitor"] = res, monitor
+        return b"IMG"
+    monkeypatch.setattr(pr, "frame_bytes", fake_bytes)
+    tok = pr.issue_token(); h = {"X-Auth-Token": tok}
+    r = client.get("/api/frame?res=720p&monitor=2", headers=h)
+    assert r.status_code == 200 and r.data == b"IMG" and r.mimetype == "image/jpeg"
+    assert seen == {"res": "720p", "monitor": 2}
+    r = client.get("/api/frame?res=nope&monitor=abc", headers=h)
+    assert r.status_code == 200 and seen["res"] is None and seen["monitor"] is None
+    monkeypatch.setattr(pr, "frame_bytes", lambda res=None, monitor=None: None)
+    r = client.get("/api/frame", headers=h)
+    assert r.status_code == 503 and r.headers.get("X-Screen-Off") == "1"
+
+
+def test_monitors_force_bypasses_cache(monkeypatch):
+    """Rescan forces a fresh display scan instead of the 10s cache (#37)."""
+    made = []
+    class FakeSct:
+        monitors = [None, {"left": 0, "top": 0, "width": 1920, "height": 1080}]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def fake_mss():
+        made.append(1); return FakeSct()
+    monkeypatch.setattr(pr, "HAS_SCREEN", True)
+    monkeypatch.setattr(pr, "mss", type("M", (), {"mss": staticmethod(fake_mss)}), raising=False)
+    pr._mons_cache["out"] = None; pr._mons_cache["ts"] = 0.0; pr._mons_cache["mss_id"] = None
+    pr.list_monitors(); pr.list_monitors()
+    assert len(made) == 1
+    pr.list_monitors(force=True)
+    assert len(made) == 2
+    pr._mons_cache["out"] = None; pr._mons_cache["ts"] = 0.0; pr._mons_cache["mss_id"] = None
+
+
+def test_v617_source_guards():
+    """#37: tablet auto-default display, binary loop, keep-awake, force rescan."""
+    src = io.open(pr.__file__, encoding="utf-8").read()
+    assert "def frame_bytes" in src and "/api/frame" in src
+    assert "createObjectURL" in src and "revokeObjectURL" in src
+    assert "!monExplicit&&viewKind==='tablet'" in src and "mons[mons.length-1].index" in src
+    assert "monExplicit=true" in src
+    assert "def keep_displays_awake" in src and "SetThreadExecutionState" in src
+    assert "loadMonitors(true)" in src and "list_monitors(force=False)" in src

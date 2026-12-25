@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.17 — 2026-12-25
+
+### Tablet becomes the extra screen by default; binary frames (#37)
+Adopting the genuinely good ideas from a community "v7/v8 second-screen" rewrite — after reviewing it carefully (its 0.35s frame cache caps at ~3 fps, its quality parameter is wired to the wrong name so the quality picker does nothing, and its single shared capture object is used from many threads, which mss does not support; we kept our faster, tested engine and took the good parts):
+- **Tablets auto-select the last display:** when the PC has more than one display (e.g. a virtual Display 2 from Parsec VDD — Settings → "This tablet IS a PC display" already walks you through installing one), a tablet in tablet view now shows that last display on first use instead of mirroring Display 1. Phones still mirror the primary. Your explicit pick in Settings always wins.
+- **Rescan displays now really rescans** (bypasses the 10s display cache), so a freshly installed virtual driver appears immediately.
+- **Binary frame endpoint** (`/api/frame`, raw JPEG): the tablet loop now fetches binary frames instead of base64-in-JSON — ~25% less data and no base64/JSON decoding per frame on old tablets; the PC cursor rides its own tiny `/api/cursor` call. Same sequential onload-gated loop and shared capture cache; the JSON `/api/screen` endpoint remains unchanged for compatibility.
+- **Virtual displays stay awake while watched:** on Windows, while a device is connected the app holds a display-required power state so an idle timeout cannot blank a virtual screen mid-session (released automatically when nobody is connected).
+
+
 ## 6.16 — 2026-12-25
 
 ### "Same Wi-Fi but no connection" is now explainable at a glance (#36)
