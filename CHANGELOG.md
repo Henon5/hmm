@@ -1,5 +1,47 @@
 # Changelog
 
+## 6.6 — 2026-12-25
+
+### Fixed: tapping the tablet screen clicks again (#27)
+- **Bug (regression from v6.3):** in tablet view the desktop picture was left inside a **58%-wide column** and the other 42% of the screen was empty — so taps almost anywhere did nothing. The picture now fills the whole tablet screen (`position:fixed`, 100vw × 100vh) and a tap clicks wherever you touch it, including the corners.
+- A tap no longer needs to be perfectly steady: the drag threshold was raised from 10px to 18px and the click window to 800ms, so a slightly wobbly finger still clicks. Press and hold the picture = right click.
+- Taps no longer depend on pointer events alone — a `touchend` fallback covers tablets that deliver touches without them, guarded so it can never fire a second click.
+- **iPad/iPhone:** holding a finger on the picture used to open Safari's *Save Image* menu, which swallowed the touch. `-webkit-touch-callout:none`, `touch-action:manipulation` and `overscroll-behavior:none` stop that, and stop double-tap zoom and rubber-band scrolling.
+- The tap ripple is visible again in tablet view, so a click visibly confirms itself.
+
+### Tablet view is full screen, and nothing else (#27)
+- No hint bars, no labels, no status line, no button rows — `#tabletHint`, `#mouseBar`, `#st`, `#mLbl`, `#mFps`, `#mTap`, `#hwBar`, `#kbdBar` and Live Mode are all hidden.
+- The whole control panel is `display:none` in tablet view, so no phone panel can leak onto the tablet. The ⚙ Settings button and the share banner were moved out of that panel so they keep working; the ⚙ itself **fades out** after 3 seconds and reappears when you tap the bottom-right corner.
+- Settings in tablet view now shows **only** the ⚙️ Settings tab — the Keyboard, Touchpad and History tab buttons are gone too.
+
+### The mouse ball — one mouse for the tablet and the PC at the same time (#27)
+- A floating **mouse ball** sits on the screen. **Drag it** to move the PC mouse, **tap** it to click, **double-tap** to double-click, **hold** it to right-click (or press its **R** button), **two fingers** to scroll, and drag its green **✥** grip to move the ball itself out of the way. It remembers where you left it.
+- It drives the **very same PC cursor the PC's own mouse drives** — nothing to switch on. Whenever the PC's real mouse moves, the ball **flashes yellow**, so you can watch both working together.
+- The PC cursor is drawn live on the tablet and refreshed ~5×/second (screen refresh doubled to ~2×/second in tablet view) so the shared mouse feels immediate.
+- Works in **both** phone and tablet view. ⚙️ Settings → **The mouse ball** → on/off and speed (*Slow / Normal / Fast*, persisted on the PC).
+
+### Fixed: the app said "Clicked" when it had not clicked (#27)
+- `/api/click` and `/api/move` returned success even when the PC had no input driver, so the tablet claimed a click that never happened. They now answer `503` with a plain explanation, and the tablet shows a red banner — *"This PC cannot be controlled yet — the input driver is missing on the PC"* — instead of silently doing nothing.
+
+## 6.5 — 2026-12-25
+
+### Fixed: tablet view could still show the phone's text box (#26)
+- **Bug:** opening Settings in tablet view revealed *every* tab page — including the phone's keyboard tab, with its "Type or use phone mic" text box and all the button grids. That is exactly what tablet view was supposed to remove. Now the overlay shows **only** Settings (`#tab-set`); the keyboard, touchpad and history tabs stay hidden.
+- **Bug:** in tablet view a text box could still be reachable at all. `#t`, `#tab-kb`, `#tab-pad`, Live Mode and the install box are now forcibly hidden whenever the device is in tablet view.
+
+### Fixed: the tablet could stay stuck on an old cached app (#26)
+- The service worker's cache name was a fixed string (`pcr-v7`) that never changed between releases, and old caches were never deleted — so a tablet that had loaded an earlier version could keep showing it. The cache name now carries the version (`pcr-v6.5`), activation **deletes every older cache**, and open pages are refreshed.
+- The page also compares its own version with `/api/version` and hard-reloads (clearing caches) when the PC is running something newer.
+
+### Tablet view never feels like the phone (#26)
+- **Choose the device type on the login screen**: *Use this device as: 📱 Phone / 📲 Tablet*, so a tablet can be set to tablet view immediately, without hunting through Settings.
+- **A real keyboard switches the app by itself.** The first genuine key press on a touch device switches it to tablet view (with a message) — because a device with a keyboard attached should behave like a computer, not like the phone remote.
+
+### Shared mouse between the PC and the tablet (#26)
+- **The PC's real mouse pointer is now drawn on the mirror.** Screen capture never included the cursor, so you literally could not see the mouse from the tablet. `/api/screen` now returns the true cursor position (absolute and relative to the mirrored display, plus which display it is on) and every device draws it, dimmed when the mouse is on another display.
+- **Edge-to-edge mouse sharing.** Turn on *Shared mouse* and choose the edge where the screens touch (right/left/top/bottom): push the PC cursor against that edge and it appears on the tablet's screen, keeping its relative height so the movement feels continuous. A background watcher handles the transfer without bouncing back and forth.
+- New `/api/cursor` and `GET/POST /api/mouseshare`; the Settings panel explains it, and says plainly when Windows has only one display so there is nowhere for the mouse to travel yet.
+
 ## 6.4 — 2026-12-25
 
 ### Share websites and information between the PC and the tablet (#25)

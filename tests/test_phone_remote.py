@@ -1,3 +1,4 @@
+import re
 """Tests for Phone Remote v6.0 (#15). Run: python -m pytest tests/ -v"""
 import io
 import os
@@ -187,12 +188,33 @@ def test_update_syntax_error(client, tmp_path, monkeypatch):
     assert r.get_json()["ok"] is False
     assert "Syntax" in r.get_json()["msg"]
 
-def test_click_move_scroll_endpoints(client):
+def test_click_move_scroll_endpoints(client, monkeypatch):
+    """With a working input driver the control routes succeed (#27)."""
+    class FakeMouse:
+        position = (10, 10)
+        def click(self, b, n=1): pass
+    monkeypatch.setattr(pr, "mouse", FakeMouse(), raising=False)
+    monkeypatch.setattr(pr, "SRES", (1920, 1080), raising=False)
     tok = pr.issue_token()
     h = {"X-Auth-Token": tok}
     assert client.post("/api/click", json={"button": "left"}, headers=h).status_code == 200
     assert client.post("/api/move", json={"dx": 1, "dy": 1}, headers=h).status_code == 200
     assert client.post("/api/scroll", json={"dy": 3}, headers=h).status_code == 200
+
+def test_click_says_so_when_the_pc_cannot_be_controlled(client, monkeypatch):
+    """Never claim a click landed when the PC has no input driver (#27)."""
+    monkeypatch.setattr(pr, "mouse", None, raising=False)
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.post("/api/click", json={"button": "left"}, headers=h)
+    assert r.status_code == 503
+    assert "pynput" in r.get_json()["error"]
+    r = client.post("/api/move", json={"dx": 1, "dy": 1}, headers=h)
+    assert r.status_code == 503
+
+def test_page_warns_when_the_pc_cannot_be_controlled(client):
+    body = client.get("/").data.decode("utf-8")
+    assert 'id="pcWarn"' in body
+    assert "showPcWarning" in body and "hidePcWarning" in body
 
 def test_malformed_json_no_500(client):
     tok = pr.issue_token()
@@ -1049,3 +1071,233 @@ def test_human_size():
     assert pr.human_size(512) == "512 B"
     assert pr.human_size(2048) == "2.0 KB"
     assert pr.human_size(5 * 1024 * 1024) == "5.0 MB"
+
+
+# ================================================================ v6.5 #26 shared mouse, tablet purity, cache busting
+def test_cursor_state_reports_position_on_a_display(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (100, 200)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    c = pr.cursor_state(1)
+    assert c["visible"] is True and c["x"] == 100 and c["y"] == 200
+    assert c["pct_x"] == round(100 / 1920 * 100, 2) and c["pct_y"] == round(200 / 1080 * 100, 2)
+    assert c["in_view"] is True and c["on_monitor"] == 1
+
+def test_cursor_not_in_view_when_mouse_is_on_the_other_display(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (2000, 300)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    c = pr.cursor_state(1)                 # mirroring display 1, but the mouse is on display 2
+    assert c["in_view"] is False and c["on_monitor"] == 2
+
+def test_cursor_state_without_mouse_is_safe(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", None, raising=False)
+    assert pr.cursor_state() == {"visible": False}
+
+def test_cursor_state_is_inside_the_second_display(monkeypatch):
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (1920 + 640, 200 + 400)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    c = pr.cursor_state(2)
+    assert c["pct_x"] == 50.0 and c["pct_y"] == 50.0 and c["in_view"] is True
+
+def test_hit_edge_detects_each_side():
+    m = DUAL[0]
+    assert pr.hit_edge((1919, 500), m, "right") is True
+    assert pr.hit_edge((900, 500), m, "right") is False
+    assert pr.hit_edge((0, 500), m, "left") is True
+    assert pr.hit_edge((500, 0), m, "top") is True
+    assert pr.hit_edge((500, 1079), m, "bottom") is True
+    assert pr.hit_edge((500, 500), m, "nonsense") is False
+
+def test_edge_target_position():
+    m = DUAL[1]
+    assert pr.edge_target_position(m, "right", 50) == (m["left"] + 2, m["top"] + m["height"] // 2)
+    assert pr.edge_target_position(m, "left", 0) == (m["left"] + m["width"] - 3, m["top"])
+    assert pr.edge_target_position(m, "bottom", 50) == (m["left"] + m["width"] // 2, m["top"] + 2)
+    assert pr.edge_target_position(m, "top", 50) == (m["left"] + m["width"] // 2, m["top"] + m["height"] - 3)
+
+def test_share_mouse_step_moves_cursor_to_the_other_display(monkeypatch):
+    pushed = {"x": 1919, "y": 540}
+    moves = []
+    class FakeMouse:
+        def click(self, b, n=1): pass
+    fm = FakeMouse()
+    monkeypatch.setattr(pr, "mouse", fm, raising=False)
+    type(fm).position = property(lambda self: (pushed["x"], pushed["y"]),
+                                 lambda self, v: (moves.append(v), pushed.update({"x": v[0], "y": v[1]})))
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["share_mouse"] = True
+    pr.settings["share_mouse_edge"] = "right"
+    pr.settings["share_mouse_target"] = 2
+    holder = pr.share_mouse_step()
+    assert holder == 2 and moves, "the cursor must jump onto display 2"
+    assert moves[-1][0] >= 1920
+
+def test_share_mouse_step_idle_when_disabled(monkeypatch):
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["share_mouse"] = False
+    assert pr.share_mouse_step() is None
+
+def test_share_mouse_needs_two_displays(monkeypatch):
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["share_mouse"] = True
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (1919, 10)})(), raising=False)
+    monkeypatch.setattr(pr, "list_monitors", lambda: [DUAL[0]])
+    assert pr.share_mouse_step() is None
+
+def test_cursor_routes(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (10, 20)})(), raising=False)
+    h = {"X-Auth-Token": pr.issue_token()}
+    d = client.get("/api/cursor?monitor=1", headers=h).get_json()
+    assert d["ok"] and d["cursor"]["visible"] is True and d["mouse"] is True
+    assert client.get("/api/cursor").status_code == 401
+
+def test_mouse_share_route(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    monkeypatch.setattr(pr, "save_settings", lambda s: None)
+    h = {"X-Auth-Token": pr.issue_token()}
+    assert client.get("/api/mouseshare").status_code == 401
+    d = client.get("/api/mouseshare", headers=h).get_json()
+    assert d["ok"] and d["can_share"] is True and d["edge"] == "right"
+    d = client.post("/api/mouseshare", json={"enabled": True, "edge": "left", "target": 2}, headers=h).get_json()
+    assert d["enabled"] is True and d["edge"] == "left" and pr.settings["share_mouse"] is True
+    assert client.post("/api/mouseshare", json={"edge": "sideways"}, headers=h).status_code == 400
+
+def test_mouse_share_reports_when_only_one_display(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: [DUAL[0]])
+    d = client.get("/api/mouseshare", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["can_share"] is False
+
+def test_screen_frame_includes_the_cursor(client, monkeypatch):
+    monkeypatch.setattr(pr, "list_monitors", lambda: DUAL)
+    monkeypatch.setattr(pr, "cap_screen", lambda res=None, monitor=None: "IMG")
+    monkeypatch.setattr(pr, "mouse", type("M", (), {"position": (960, 540)})(), raising=False)
+    d = client.get("/api/screen?monitor=1", headers={"X-Auth-Token": pr.issue_token()}).get_json()
+    assert d["cursor"]["visible"] is True and d["cursor"]["pct_x"] == 50.0
+    assert d["version"] == pr.VERSION
+
+def test_version_route_is_public(client):
+    d = client.get("/api/version").get_json()
+    assert d["version"] == pr.VERSION
+
+def test_service_worker_cache_is_versioned(client):
+    """A tablet must never keep serving an old cached copy of the app (#26)."""
+    sw = client.get("/sw.js").data.decode("utf-8")
+    assert "pcr-v" + pr.VERSION in sw, "cache name must carry the version"
+    assert "__VER__" not in sw
+    assert "caches.delete" in sw, "old caches must be purged on activate"
+
+def test_tablet_settings_overlay_shows_only_settings(client):
+    """The phone's keyboard tab (with its text box) must never appear in tablet view (#26 fix)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet.settings-open #tab-kb,body.mode-tablet.settings-open #tab-pad" in body
+    assert "body.mode-tablet.settings-open #tab-set{display:block!important}" in body
+    assert "body.mode-tablet #t,body.mode-tablet #tab-kb,body.mode-tablet #tab-pad" in body
+
+def test_page_draws_the_pc_cursor(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "pcCursor" in body and "drawPcCursor" in body
+    assert "Shared mouse" in body and "Share the mouse between the PC and the tablet" in body
+
+def test_page_has_device_chooser_and_stale_guard(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "Use this device as:" in body and 'data-mode="tablet"' in body
+    assert "checkPageVersion" in body and 'PAGE_VERSION="' + pr.VERSION + '"' in body
+    assert "Keyboard found" in body
+
+
+# ================================================================ v6.6 #27 tap-to-click fix, full screen, mouse ball
+def test_tablet_screen_is_really_full_screen(client):
+    """In v6.3 the desktop picture sat in a 58% column and the rest of the screen was dead (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet #mir{position:fixed;left:0;top:0;width:100vw;height:100vh" in body
+    assert "body.mode-tablet #sImg{width:100%;height:100%;object-fit:contain" in body
+    assert "body.mode-tablet .splitWrap{display:block}" in body
+    assert "body.mode-tablet .splitLeft,body.mode-tablet .splitRight{flex:none" in body
+
+def test_no_lower_clutter_in_tablet_view(client):
+    """The hint bars, labels and status line must not appear on a full-screen tablet (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    for sel in ["#tabletHint", "#mouseBar", "#st", "#mLbl", "#mFps", "#mTap"]:
+        assert sel in body
+    assert ("body.mode-tablet #mFull,body.mode-tablet #mLbl,body.mode-tablet #mTap," in body
+            and "body.mode-tablet #tabletHint,body.mode-tablet #mouseBar,body.mode-tablet #st," in body)
+
+def test_gear_button_fades_away(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet.gear-show #tabletGear{opacity:1" in body
+    assert "function flashGear()" in body
+
+def test_tap_ripple_is_visible_in_tablet_view(client):
+    """A tap must show that the click landed (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet #tapRipple{display:block!important}" in body
+
+def test_tap_always_clicks(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "function tapClick(clientX, clientY)" in body
+    assert "if(!moved&&!held&&dt<800)" in body
+    assert "button:'right'" in body          # press and hold = right click
+    assert "lastPointerUpT" in body         # no double-fire from the touch fallback
+
+def test_tablet_hides_all_phone_panels(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.mode-tablet #ctrl{display:none}" in body
+    assert "body.mode-tablet.settings-open .tabs .tab{display:none!important}" in body
+    assert "body.mode-tablet.settings-open .tabs .tab.setTab{display:block!important" in body
+
+def test_gear_and_share_banner_are_outside_the_hidden_panel(client):
+    """Hiding #ctrl must not take the Settings button or the share banner with it (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    i = body.index('<div id="ctrl">')
+    depth = 0
+    j = i
+    for m in re.finditer(r'<div\b|</div>', body[i:]):
+        depth += -1 if m.group(0) == "</div>" else 1
+        if depth == 0:
+            j = i + m.end()
+            break
+    ctrl = body[i:j]
+    assert 'id="tabletGear"' not in ctrl
+    assert 'id="shareBanner"' not in ctrl
+    assert 'id="mouseBall"' not in ctrl
+    assert 'id="tab-kb"' in ctrl
+
+def test_mouse_ball_is_present_and_drives_the_pc(client):
+    body = client.get("/").data.decode("utf-8")
+    for n in ["mouseBall", "ballCore", "ballGrip", "ballBtn"]:
+        assert 'id="%s"' % n in body
+    assert "function setBall(on)" in body
+    assert "BALL_GAIN" in body
+    assert "holdFired" in body                       # hold = right click
+    assert "clickPc('double')" in body              # double tap = double click
+    assert "clickPc('right')" in body               # R button / hold
+    assert "P('/api/move'" in body                  # dragging the ball moves the PC mouse
+
+def test_mouse_ball_works_in_both_views(client):
+    body = client.get("/").data.decode("utf-8")
+    assert "body.ball-on #mouseBall{display:block}" in body
+    assert "ballOn&&ok" in body
+
+def test_pc_mouse_and_ball_work_at_the_same_time(client):
+    """The ball flashes when the PC's own mouse moves — one cursor, two controllers (#27)."""
+    body = client.get("/").data.decode("utf-8")
+    assert "pc-moved" in body and "lastPcCursor" in body
+    assert "b.classList.add('pc-moved')" in body
+
+def test_mouse_ball_settings_are_writable_on_old_settings_files(client, monkeypatch):
+    """An upgraded install has no mouse_ball key in its settings file yet (#27)."""
+    monkeypatch.setattr(pr, "settings", {"pin": "x"})
+    monkeypatch.setattr(pr, "save_settings", lambda s: None)
+    c = pr.app.test_client()
+    h = {"X-Auth-Token": pr.issue_token()}
+    assert c.post("/api/setting", json={"key": "mouse_ball", "value": False}, headers=h).status_code == 200
+    assert pr.settings["mouse_ball"] is False
+    assert c.post("/api/setting", json={"key": "ball_speed", "value": "fast"}, headers=h).status_code == 200
+    assert pr.settings["ball_speed"] == "fast"
+    assert c.post("/api/setting", json={"key": "ball_speed", "value": "warp"}, headers=h).status_code == 400
+
+def test_mouse_ball_defaults_on(monkeypatch):
+    assert pr.DEFAULT_SETTINGS["mouse_ball"] is True
+    assert pr.DEFAULT_SETTINGS["ball_speed"] == "normal"

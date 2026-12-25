@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.4"
+VERSION = "6.6"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -66,6 +66,8 @@ DEFAULT_SETTINGS = {
     "save_history": True, "trust_devices": True, "pin": "", "resolution": "480p",
     "monitor": 1, "update_repo": GITHUB_REPO, "default_mode": "auto",
     "auto_open_shared_links": False, "share_hotkey": True,
+    "share_mouse": False, "share_mouse_edge": "right", "share_mouse_target": 2,
+    "mouse_ball": True, "ball_speed": "normal",
 }
 
 # ---------------------------------------------------------------- logging (#10)
@@ -706,10 +708,14 @@ def map_pct_to_monitor(x_pct, y_pct, mon):
     return x, y
 
 def screen_frame(res=None, monitor=None):
-    """One mirrored frame plus the geometry of the display it came from (#24)."""
+    """One mirrored frame plus the geometry of the display and the real PC cursor (#24, #26)."""
     mon = get_monitor(monitor if monitor is not None else settings.get("monitor", 1))
     return {"img": cap_screen(res, mon["index"]), "monitor": mon,
-            "monitors": list_monitors(), "res": res if res in RES_MAP else settings.get("resolution", "480p")}
+            "monitors": list_monitors(), "res": res if res in RES_MAP else settings.get("resolution", "480p"),
+            "cursor": cursor_state(mon["index"]), "version": VERSION}
+
+INPUT_HELP = ("This PC cannot be controlled yet: the input driver (pynput) is not available. "
+              "On the PC, install it with  pip install pynput  and restart Phone Remote.")
 
 def type_direct(text):
     """
@@ -907,6 +913,156 @@ def human_size(n):
             return ("%.0f %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
         n /= 1024.0
     return "?"
+
+# ---------------------------------------------------------------- shared mouse (#26)
+MOUSE_EDGES = ("off", "right", "left", "top", "bottom")
+
+def cursor_position():
+    """Where the PC mouse actually is right now (absolute desktop pixels), or None."""
+    if mouse is None:
+        return None
+    try:
+        x, y = mouse.position
+        return int(x), int(y)
+    except Exception:
+        return None
+
+def cursor_monitor(pos=None, mons=None):
+    """Which display the PC mouse is currently on."""
+    pos = pos or cursor_position()
+    mons = mons or list_monitors()
+    if not pos:
+        return None
+    x, y = pos
+    for m in mons:
+        if m["left"] <= x < m["left"] + m["width"] and m["top"] <= y < m["top"] + m["height"]:
+            return m
+    return None
+
+def cursor_state(monitor_index=None):
+    """
+    The PC cursor, expressed both absolutely and as a percentage of the display being
+    mirrored — so every device can DRAW the real mouse on its own screen (#26).
+    Without this the mirror is just a picture with no pointer at all.
+    """
+    pos = cursor_position()
+    if not pos:
+        return {"visible": False}
+    mons = list_monitors()
+    mon = get_monitor(monitor_index) if monitor_index is not None else (cursor_monitor(pos, mons) or mons[0])
+    on = cursor_monitor(pos, mons)
+    rel_x = (pos[0] - mon["left"]) / float(mon["width"] or 1) * 100.0
+    rel_y = (pos[1] - mon["top"]) / float(mon["height"] or 1) * 100.0
+    return {"visible": True, "x": pos[0], "y": pos[1],
+            "pct_x": round(rel_x, 2), "pct_y": round(rel_y, 2),
+            "monitor": mon["index"], "on_monitor": on["index"] if on else None,
+            "in_view": bool(on and on["index"] == mon["index"])}
+
+def warp_cursor(x, y):
+    """Put the PC mouse at an absolute desktop position."""
+    if mouse is None:
+        return False
+    try:
+        mouse.position = (int(x), int(y))
+        return True
+    except Exception:
+        log.exception("warp_cursor failed")
+        return False
+
+def edge_target_position(mon, edge, offset_pct=50.0):
+    """
+    Where the cursor should appear on `mon` when it arrives over `edge` (#26).
+    Arriving from the right-hand screen -> appear at its left edge, and so on.
+    """
+    off = max(0.0, min(100.0, float(offset_pct))) / 100.0
+    if edge == "right":      # travelled off the right side -> land on the left side
+        return mon["left"] + 2, mon["top"] + int(mon["height"] * off)
+    if edge == "left":
+        return mon["left"] + mon["width"] - 3, mon["top"] + int(mon["height"] * off)
+    if edge == "bottom":
+        return mon["left"] + int(mon["width"] * off), mon["top"] + 2
+    if edge == "top":
+        return mon["left"] + int(mon["width"] * off), mon["top"] + mon["height"] - 3
+    return mon["left"] + mon["width"] // 2, mon["top"] + mon["height"] // 2
+
+def hit_edge(pos, mon, edge, margin=1):
+    """True when the cursor is pressed against `edge` of display `mon`."""
+    if not pos or not mon:
+        return False
+    x, y = pos
+    if edge == "right":
+        return x >= mon["left"] + mon["width"] - 1 - margin
+    if edge == "left":
+        return x <= mon["left"] + margin
+    if edge == "top":
+        return y <= mon["top"] + margin
+    if edge == "bottom":
+        return y >= mon["top"] + mon["height"] - 1 - margin
+    return False
+
+def share_mouse_step(last_holder=None):
+    """
+    One tick of mouse sharing between the PC screen and the tablet's screen (#26).
+    If the cursor is pushed against the configured edge of one display, it is moved onto
+    the other one — so one mouse genuinely travels between the PC and the tablet.
+    Returns the index of the display now holding the cursor (or None when idle).
+    """
+    if not settings.get("share_mouse", False):
+        return None
+    edge = settings.get("share_mouse_edge", "right")
+    if edge not in MOUSE_EDGES or edge == "off":
+        return None
+    pos = cursor_position()
+    mons = list_monitors()
+    if not pos or len(mons) < 2:
+        return None
+    src = cursor_monitor(pos, mons)
+    if not src:
+        return None
+    target_idx = int(settings.get("share_mouse_target", 2) or 2)
+    dst = None
+    for m in mons:
+        if m["index"] == target_idx and m["index"] != src["index"]:
+            dst = m
+    if dst is None:
+        for m in mons:                       # fall back to "the other display"
+            if m["index"] != src["index"]:
+                dst = m
+                break
+    if dst is None or not hit_edge(pos, src, edge):
+        return src["index"]
+    # keep the cursor at the same relative height/width so it feels continuous
+    if edge in ("right", "left"):
+        off = (pos[1] - src["top"]) / float(src["height"] or 1) * 100.0
+    else:
+        off = (pos[0] - src["left"]) / float(src["width"] or 1) * 100.0
+    x, y = edge_target_position(dst, edge, off)
+    if warp_cursor(x, y):
+        log.info("Shared mouse: display %d -> display %d", src["index"], dst["index"])
+        return dst["index"]
+    return src["index"]
+
+def run_mouse_share():
+    """Background watcher that moves the cursor between the PC screen and the tablet (#26)."""
+    last = None
+    armed = True
+    while True:
+        try:
+            if settings.get("share_mouse", False) and mouse is not None:
+                pos = cursor_position()
+                mons = list_monitors()
+                src = cursor_monitor(pos, mons) if pos else None
+                edge = settings.get("share_mouse_edge", "right")
+                if src and not hit_edge(pos, src, edge, margin=3):
+                    armed = True                       # left the edge: re-arm the jump
+                if armed:
+                    holder = share_mouse_step(last)
+                    if holder is not None and src and holder != src["index"]:
+                        last = holder
+                        armed = False                  # do not bounce straight back
+        except Exception:
+            log.exception("run_mouse_share failed")
+        time.sleep(0.05)
 
 # ---------------------------------------------------------------- device types & modes (#23)
 VALID_DEVICE_TYPES = ("phone", "tablet", "desktop")
@@ -1327,9 +1483,16 @@ MANIFEST = {"name": "PC Remote", "short_name": "PC Remote", "start_url": "/",
     "orientation": "any",
     "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"}]}
 # Network-first for HTML/manifest; cache only static assets (#3).
-SW_JS = """const C='pcr-v7';
+SW_JS = """const C='pcr-v__VER__';
 self.addEventListener('install',e=>self.skipWaiting());
-self.addEventListener('activate',e=>e.waitUntil(clients.claim()));
+self.addEventListener('activate',e=>e.waitUntil((async()=>{
+  // Throw away every older cache so a tablet can never keep showing an old version (#26).
+  const keys=await caches.keys();
+  await Promise.all(keys.filter(k=>k!==C).map(k=>caches.delete(k)));
+  await clients.claim();
+  const cls=await self.clients.matchAll({type:'window'});
+  cls.forEach(c=>{try{c.navigate(c.url)}catch(e){}});
+})()));
 self.addEventListener('fetch',e=>{
   const u=new URL(e.request.url);
   if(u.pathname.startsWith('/api/'))return;
@@ -1432,36 +1595,93 @@ label{font-size:11px;color:#777}
 body.mode-tablet .phoneOnly{display:none!important}
 /* TABLET MODE = JUST A SCREEN (#24). No button rows, no boxes, no Send button:
    the tablet behaves like a monitor with a real keyboard attached. */
-body.mode-tablet{overflow:hidden;background:#000}
-body.mode-tablet #ctrl{padding:0;max-width:none;margin:0}
-body.mode-tablet #mir{border-bottom:none;min-height:100vh;height:100vh;background:#000}
-body.mode-tablet #sImg{width:100%;height:100vh;object-fit:contain;max-height:none}
+body.mode-tablet{overflow:hidden;background:#000;
+  /* iPad/iPhone: no double-tap zoom, no rubber-band scrolling, and above all no
+     "Save Image" callout menu when you hold a finger on the picture — that menu
+     used to swallow the touch and made the tablet feel unresponsive (#27). */
+  touch-action:manipulation;overscroll-behavior:none;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+body.mode-tablet #sImg{-webkit-user-drag:none;-webkit-user-select:none;user-select:none;
+  -webkit-touch-callout:none;touch-action:none}
+/* The desktop picture IS the whole tablet screen (#27). In v6.3 it was left inside a
+   58%-wide column and the rest of the screen was dead space where taps did nothing. */
+body.mode-tablet .splitWrap{display:block}
+body.mode-tablet .splitLeft,body.mode-tablet .splitRight{flex:none;min-width:0;width:100%}
+body.mode-tablet #ctrl{display:none}
+body.mode-tablet #mir{position:fixed;left:0;top:0;width:100vw;height:100vh;
+  min-height:0;border:none;background:#000;z-index:1;overflow:hidden}
+body.mode-tablet #sImg{width:100%;height:100%;object-fit:contain;max-height:none;display:block}
+body.mode-tablet #cursorLayer{position:absolute;inset:0}
 body.mode-tablet .tabs .hideInTablet{display:none}
 body.mode-tablet #tabletPane{display:block}
 body.mode-tablet .sec,body.mode-tablet .row,body.mode-tablet #installBox,
 body.mode-tablet label,body.mode-tablet #st{display:none!important}
 body.mode-tablet .tabs{display:none!important}
 body.mode-tablet .tabPage{display:none!important}
-body.mode-tablet.settings-open .tabPage{display:block!important}
+/* Only the Settings page may appear in the tablet overlay — never the phone's keyboard
+   tab with its text box and button grids (#26 fix). */
+body.mode-tablet.settings-open .tabPage{display:none!important}
+body.mode-tablet.settings-open #tab-set{display:block!important}
+body.mode-tablet.settings-open #tab-kb,body.mode-tablet.settings-open #tab-pad,
+body.mode-tablet.settings-open #tab-hist{display:none!important}
 body.mode-tablet.settings-open #ctrl{position:fixed;inset:0;background:#000e;z-index:5;
   overflow-y:auto;padding:14px;display:block!important}
 body.mode-tablet.settings-open .sec{display:block!important}
 body.mode-tablet.settings-open .row{display:flex!important}
 body.mode-tablet.settings-open label{display:block!important}
 body.mode-tablet.settings-open .tabs{display:flex!important}
+/* In tablet view Settings is the ONLY tab — no Keyboard, Touchpad or History buttons (#27) */
+body.mode-tablet.settings-open .tabs .tab{display:none!important}
+body.mode-tablet.settings-open .tabs .tab.setTab{display:block!important;flex:1}
 body.mode-tablet.settings-open #tabletHint,body.mode-tablet.settings-open #tabletGear{display:none}
 #setClose{display:none}
 body.mode-tablet.settings-open #setClose{display:block!important}
 body.mode-tablet .keepInTablet{display:flex!important}
-/* the tablet is already full-screen: drop the mirror's own overlay buttons/labels (#24) */
+/* Full screen means FULL screen: no labels, no hint bars, no status line, nothing (#27).
+   Only the tap ripple stays, so you can SEE that a tap really clicked. */
 body.mode-tablet #mFull,body.mode-tablet #mLbl,body.mode-tablet #mTap,
-body.mode-tablet #mFps,body.mode-tablet #tapRipple{display:none!important}
+body.mode-tablet #mFps,body.mode-tablet #liveBadge,body.mode-tablet #installBox,
+body.mode-tablet #tabletHint,body.mode-tablet #mouseBar,body.mode-tablet #st,
+body.mode-tablet #hwBar,body.mode-tablet #kbdBar{display:none!important}
+/* ...but the tap ripple stays, so a tap visibly confirms the click landed (#27) */
+body.mode-tablet #tapRipple{display:block!important}
+/* In tablet view there is never a text box to click into (#26) */
+body.mode-tablet #t,body.mode-tablet #tab-kb,body.mode-tablet #tab-pad,
+body.mode-tablet #liveBadge,body.mode-tablet #installBox{display:none!important}
 #tabletHint{position:fixed;left:8px;bottom:8px;background:#000a;color:#0f8;font-size:11px;
   padding:4px 8px;border-radius:6px;z-index:3;pointer-events:none;opacity:.75}
 #tabletGear{position:fixed;right:8px;bottom:8px;background:#000a;color:#888;border:1px solid #222;
-  border-radius:8px;font-size:13px;padding:8px 10px;z-index:3;min-height:40px;min-width:40px}
+  border-radius:8px;font-size:13px;padding:8px 10px;z-index:4;min-height:40px;min-width:40px;
+  opacity:0;pointer-events:none;transition:opacity .25s}
+body.mode-tablet.gear-show #tabletGear{opacity:1;pointer-events:auto}
 #directDot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#555;margin-right:5px}
 #directDot.on{background:#00ff88}
+/* the PC's real mouse pointer, drawn on top of the mirror so every device can see it (#26) */
+#cursorLayer{position:absolute;inset:0;pointer-events:none;z-index:4}
+#pcCursor{position:absolute;width:18px;height:18px;transform:translate(-2px,-2px);display:none;
+  filter:drop-shadow(0 0 2px #000)}
+#pcCursor svg{display:block}
+#pcCursor.off{opacity:.35}
+#mouseBar{display:none}
+/* ---- THE MOUSE BALL: one mouse for the tablet and the PC at the same time (#27) ---- */
+#mouseBall{position:fixed;right:20px;bottom:20px;width:84px;height:84px;border-radius:50%;
+  z-index:5;display:none;touch-action:none;user-select:none;-webkit-user-select:none;
+  -webkit-tap-highlight-color:transparent;
+  background:radial-gradient(circle at 34% 28%,#243444,#0a1017 72%);
+  border:2px solid #00ff88;box-shadow:0 6px 20px #000d}
+body.ball-on #mouseBall{display:block}
+#ballCore{position:absolute;left:50%;top:50%;width:30px;height:30px;margin:-15px 0 0 -15px;
+  border-radius:50%;pointer-events:none;
+  background:radial-gradient(circle at 34% 28%,#eaf6ff,#7fb2d9 55%,#20415c);
+  box-shadow:0 0 10px #00ff8866}
+#mouseBall.moving #ballCore{box-shadow:0 0 16px #00ff88}
+#mouseBall.pc-moved{border-color:#ffd60a;box-shadow:0 0 18px #ffd60a88}
+#ballGrip{position:absolute;left:50%;top:-13px;width:46px;height:20px;margin-left:-23px;
+  border-radius:10px;background:#00ff88;color:#00240f;font-size:11px;line-height:20px;
+  text-align:center;pointer-events:auto;touch-action:none;box-shadow:0 2px 6px #000a}
+#ballBtn{position:absolute;left:50%;bottom:-13px;width:46px;height:20px;margin-left:-23px;
+  border-radius:10px;background:#1b2a38;color:#9fd;border:1px solid #2c4256;font-size:11px;
+  line-height:20px;text-align:center;pointer-events:auto;touch-action:none}
 #tabletPane{display:none}
 #kbdBar{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 #kbdBar .b{flex:1;min-width:64px}
@@ -1486,9 +1706,33 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <button id="pinB" onclick="chkPin()">CONNECT</button>
 <label id="trustLbl" style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:#aaa;text-align:left;min-height:44px">
 <input type="checkbox" id="trustMe" checked style="width:22px;height:22px;flex-shrink:0"> Remember this device — no more PIN</label>
-<input id="devName" maxlength="40" placeholder="Device name (e.g. My iPhone)" autocomplete="off" aria-label="Device name" style="width:220px;padding:10px;border-radius:10px;border:1px solid #333;background:#111;color:#fff;font-size:14px;outline:none">
+<input id="devName" maxlength="40" placeholder="Device name (e.g. My iPad)" autocomplete="off" aria-label="Device name" style="width:220px;padding:10px;border-radius:10px;border:1px solid #333;background:#111;color:#fff;font-size:14px;outline:none">
+<p style="font-size:12px;color:#aaa;margin-top:14px;margin-bottom:6px">Use this device as:</p>
+<div class="modeBtns" style="width:240px" id="pinModeBtns">
+<button class="b gr" data-mode="phone" onclick="pickMode('phone')">📱 Phone</button>
+<button class="b gr" data-mode="tablet" onclick="pickMode('tablet')">📲 Tablet</button>
+</div>
 <p style="font-size:11px;color:#555;margin-top:10px;max-width:300px">Trusted devices stay logged in on every browser until you remove them in ⚙️ Settings.</p>
 <p id="pinE">❌ Wrong PIN!</p>
+</div>
+
+<button id="tabletGear" onclick="openSettingsTab()" aria-label="Settings">⚙</button>
+<div id="pcWarn" style="display:none;position:fixed;left:10px;right:10px;top:10px;z-index:9;
+  background:#2b0d0d;border:1px solid #ff3b30;border-radius:10px;padding:12px;
+  font-size:13px;color:#ffd7d4"></div>
+<div id="shareBanner" style="display:none;position:fixed;left:10px;right:10px;top:10px;z-index:6;
+  background:#0d1a12;border:1px solid #00ff88;border-radius:10px;padding:12px;font-size:13px;color:#ddd">
+<div id="shareTxt" style="word-break:break-word"></div>
+<div class="row" style="margin-top:8px" id="shareBtns"></div>
+</div>
+
+<!-- THE MOUSE BALL (#27): one mouse for the tablet and the PC at the same time.
+     Drag the ball = move the PC mouse. Tap it = click. Double-tap = double click.
+     Hold it = right click. Two fingers = scroll. Drag the green grip = move the ball. -->
+<div id="mouseBall" role="button" aria-label="Mouse ball: drag to move the PC mouse, tap to click">
+<div id="ballGrip" aria-label="Move the ball">✥</div>
+<div id="ballCore"></div>
+<div id="ballBtn" aria-label="Right click">R</div>
 </div>
 
 <div id="main">
@@ -1499,6 +1743,7 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <button id="mFull" onclick="goFull()" aria-label="Fullscreen">⛶ Full</button>
 <div id="mTap">👆 Tap to click · Drag to move</div>
 <img id="sImg" src="" alt="PC screen mirror">
+<div id="cursorLayer"><div id="pcCursor"><svg width="18" height="18" viewBox="0 0 18 18"><path d="M2 1 L2 14 L5.5 10.8 L8 16 L10.4 15 L8 9.8 L13 9.6 Z" fill="#fff" stroke="#000" stroke-width="1"/></svg></div></div>
 <div id="noS">Screen loading...</div>
 <div id="tapRipple"></div>
 </div>
@@ -1507,21 +1752,16 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 
 <!-- TABLET MODE (#24): the tablet IS a screen. No text box, no Send button, no key rows.
      Type on its keyboard and it goes straight to the PC, exactly like a real computer. -->
-<div id="shareBanner" style="display:none;position:fixed;left:10px;right:10px;top:10px;z-index:6;
-  background:#0d1a12;border:1px solid #00ff88;border-radius:10px;padding:12px;font-size:13px;color:#ddd">
-<div id="shareTxt" style="word-break:break-word"></div>
-<div class="row" style="margin-top:8px" id="shareBtns"></div>
-</div>
 <div id="tabletPane">
+<div id="mouseBar">🖱️ shared mouse</div>
 <div id="tabletHint"><span id="directDot"></span><span id="tabletHintTxt">⌨️ type — it goes straight to the PC</span></div>
-<button id="tabletGear" onclick="openSettingsTab()" aria-label="Settings">⚙</button>
 </div>
 
 <div class="tabs" role="tablist">
 <button class="tab active hideInTablet" onclick="switchTab('kb',this)" role="tab" aria-selected="true">⌨️ Keyboard</button>
 <button class="tab hideInTablet" onclick="switchTab('pad',this)" role="tab" aria-selected="false">🖱️ Touchpad</button>
 <button class="tab" onclick="switchTab('hist',this)" role="tab" aria-selected="false">📜 History</button>
-<button class="tab" onclick="switchTab('set',this)" role="tab" aria-selected="false">⚙️ Settings</button>
+<button class="tab setTab" onclick="switchTab('set',this)" role="tab" aria-selected="false">⚙️ Settings</button>
 </div>
 
 <!-- KEYBOARD TAB -->
@@ -1721,6 +1961,30 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <p style="font-size:11px;color:#666;margin-top:6px" id="fileInfo">Files you send are saved in the PC's <b>PhoneRemote</b> folder inside Downloads.</p>
 <div id="fileList" style="max-height:45vh;overflow-y:auto;margin-top:6px"></div>
 </div>
+<div class="sec"><h3>🖱️ The mouse ball</h3>
+<div class="setRow"><div><div class="setLabel">Show the mouse ball</div><div class="setDesc">One mouse for this tablet and the PC at the same time</div></div>
+<label class="toggle"><input type="checkbox" id="ballEnable" onchange="setBall(this.checked)" aria-label="Show the mouse ball"><span class="slider"></span></label></div>
+<p style="font-size:11px;color:#888;margin:2px 0 4px">Speed of the ball:</p>
+<div class="modeBtns" id="ballSpeedBtns">
+<button class="b gr" data-sp="slow" onclick="setBallSpeed('slow')">Slow</button>
+<button class="b gr" data-sp="normal" onclick="setBallSpeed('normal')">Normal</button>
+<button class="b gr" data-sp="fast" onclick="setBallSpeed('fast')">Fast</button>
+</div>
+<p style="font-size:11px;color:#888;margin-top:8px">Drag the ball to move the PC mouse · tap it to click · double-tap to double-click · hold it to right-click · two fingers to scroll · drag the green ✥ grip to move the ball out of the way. The PC's own mouse keeps working the whole time — the ball flashes yellow when it moves.</p>
+</div>
+<div class="sec"><h3>🖱️ Share the mouse between the PC and the tablet</h3>
+<div class="setRow"><div><div class="setLabel">Shared mouse</div><div class="setDesc">Push the cursor to the screen edge and it continues onto the tablet</div></div>
+<label class="toggle"><input type="checkbox" id="msEnable" onchange="setMouseShare()" aria-label="Share the mouse between the PC and the tablet"><span class="slider"></span></label></div>
+<p style="font-size:11px;color:#888;margin:0 0 4px">Edge that moves the mouse across:</p>
+<div class="modeBtns" id="msEdgeBtns">
+<button class="b gr" data-edge="right" onclick="setMsEdge('right')">Right</button>
+<button class="b gr" data-edge="left" onclick="setMsEdge('left')">Left</button>
+<button class="b gr" data-edge="top" onclick="setMsEdge('top')">Top</button>
+<button class="b gr" data-edge="bottom" onclick="setMsEdge('bottom')">Bottom</button>
+</div>
+<p style="font-size:11px;color:#666;margin-top:6px" id="msInfo"></p>
+<p style="font-size:11px;color:#888;margin-top:4px">The PC's real mouse pointer is now drawn on this screen, so you can always see where it is — and dragging on the tablet moves it.</p>
+</div>
 <div class="sec"><h3>🟢 Connected right now</h3>
 <div id="devList2"></div>
 <button class="b gr" style="width:100%;margin-top:6px" onclick="loadConnected()">🔄 Refresh</button>
@@ -1814,6 +2078,26 @@ function authBody(extra){
     b.mode=viewMode;
     return b;
 }
+let gearT=null;
+function flashGear(){
+    document.body.classList.add('gear-show');
+    clearTimeout(gearT);
+    gearT=setTimeout(()=>document.body.classList.remove('gear-show'),3000);
+}
+// Tablet view is full screen: the ⚙ button fades away and comes back when you want it.
+document.addEventListener('pointerdown',e=>{
+    if(!ok||viewKind!=='tablet')return;
+    if(e.clientX>window.innerWidth-110&&e.clientY>window.innerHeight-110)flashGear();
+},true);
+function pickMode(m){
+    viewMode=m;localStorage.setItem('pcr_view_mode',m);
+    document.querySelectorAll('#pinModeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===m));
+}
+function paintModeBtns(){
+    document.querySelectorAll('#pinModeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===viewMode));
+    document.querySelectorAll('.modeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===viewMode));
+}
+paintModeBtns();
 function chkPin(){
     const remember=document.getElementById('trustMe').checked;
     const name=document.getElementById('devName').value.trim();
@@ -1862,6 +2146,11 @@ function applyView(){
     if(v)v.innerText=(deviceKind||'?')+' · '+viewKind+' view'+(viewKind==='tablet'?' · display '+localMon:'');
     document.querySelectorAll('.modeBtns .b').forEach(x=>x.classList.toggle('on',x.dataset.mode===viewMode));
     updateTabletHint();
+    applyBall();                                   // show/hide the mouse ball for this view (#27)
+    if(typeof scrT!=='undefined'&&scrT){            // tablet view refreshes faster
+        clearInterval(scrT);scrT=setInterval(rScr,viewKind==='tablet'?450:800);
+    }
+    if(viewKind==='tablet')flashGear();else document.body.classList.remove('gear-show');
     if(viewKind!=='tablet'){
         const kbTab=document.querySelector('.tab.hideInTablet');
         if(kbTab&&document.querySelectorAll('.tabPage.active').length===0)switchTab('kb',kbTab);
@@ -1882,6 +2171,11 @@ function openSettingsTab(){
 }
 function closeSettingsOverlay(){document.body.classList.remove('settings-open')}
 function switchToPhoneView(){setMode('phone');const kbTab=document.querySelector('.tab.hideInTablet');if(kbTab)switchTab('kb',kbTab)}
+function afterModeChange(){
+    applyBall();
+    if(viewKind==='tablet')flashGear();else document.body.classList.remove('gear-show');
+    if(scrT){clearInterval(scrT);scrT=setInterval(rScr,viewKind==='tablet'?450:800)}
+}
 function setMode(m){
     viewMode=m;localStorage.setItem('pcr_view_mode',m);
     applyView();
@@ -1893,7 +2187,7 @@ function setMode(m){
 function goMain(){
     ok=true;document.getElementById('pinS').style.display='none';document.getElementById('main').style.display='block';
     if(!deviceKind){deviceKind=detectDevice();localStorage.setItem('pcr_device_kind',deviceKind)}
-    applyView();startScr();
+    applyView();startScr();applyBall();
 }
 function forgetThisDevice(){
     fetch('/api/trust',{method:'POST',headers:authHeaders(),body:JSON.stringify({action:'revoke',id:deviceId,device_key:deviceKey})})
@@ -1902,7 +2196,10 @@ function forgetThisDevice(){
 }
 
 function authHeaders(){return {'Content-Type':'application/json','X-Auth-Token':authToken}}
-function P(u,d){if(!ok)return Promise.reject();return fetch(u,{method:'POST',headers:authHeaders(),body:JSON.stringify(d)}).then(r=>{if(r.status===401){location.reload();throw new Error('unauthorized')}return r}).catch(()=>{document.getElementById('st').innerText='⚠️ Lost!'})}
+function P(u,d){if(!ok)return Promise.reject();return fetch(u,{method:'POST',headers:authHeaders(),body:JSON.stringify(d)}).then(r=>{
+    if(r.status===401){location.reload();throw new Error('unauthorized')}
+    if(r.status===503){r.json().then(j=>showPcWarning(j.error||'This PC cannot be controlled yet.')).catch(()=>{})}
+    return r}).catch(()=>{const st=document.getElementById('st');if(st)st.innerText='⚠️ Lost!'})}
 function G(u){if(!ok)return Promise.reject();return fetch(u,{headers:{'X-Auth-Token':authToken}}).then(r=>{if(r.status===401){location.reload();throw new Error('unauthorized')}return r}).catch(()=>{})}
 
 function sendT(){
@@ -1972,7 +2269,11 @@ function loadSettings(){
         checkUpdate(false);
         loadConnected();
         loadMonitors();
+        loadMouseShare();
         applyView();
+        applyBall();
+        paintBallUi();
+        if(viewKind==='tablet')flashGear();
         const ao=document.getElementById('autoOpenChk');
         if(ao)ao.checked=!!d.auto_open_shared_links;
         const lr=document.getElementById('localResInfo');
@@ -2080,6 +2381,30 @@ function loadMonitors(){
             (mons.length<2?' — only one display on the PC right now.':'') ;
         updateTabletHint();
     }).catch(()=>{});
+}
+// --- sharing the mouse between the PC and the tablet (#26)
+let msState={enabled:false,edge:'right',can_share:false};
+function loadMouseShare(){
+    G('/api/mouseshare').then(r=>r.json()).then(d=>{
+        msState=d;
+        const c=document.getElementById('msEnable');if(c)c.checked=!!d.enabled;
+        document.querySelectorAll('#msEdgeBtns .b').forEach(b=>b.classList.toggle('on',b.dataset.edge===d.edge));
+        const i=document.getElementById('msInfo');
+        if(i)i.innerText=d.can_share
+            ?(d.enabled?'On — push the mouse to the '+d.edge+' edge of one screen and it appears on the other.':'Off. Pick the edge where the two screens touch.')
+            :'Windows only has one display, so there is nowhere for the mouse to travel yet. See “This tablet IS a PC display” above.';
+    }).catch(()=>{});
+}
+function setMouseShare(){
+    const on=document.getElementById('msEnable').checked;
+    P('/api/mouseshare',{enabled:on,edge:msState.edge,target:localMon}).then(r=>r.json()).then(d=>{
+        document.getElementById('st').innerText=d.enabled?'🖱️ Shared mouse on':'🖱️ Shared mouse off';
+        loadMouseShare();
+    }).catch(()=>{});
+}
+function setMsEdge(e){
+    msState.edge=e;
+    P('/api/mouseshare',{edge:e,enabled:msState.enabled,target:localMon}).then(()=>loadMouseShare()).catch(()=>{});
 }
 function pcHelper(app){
     P('/api/launch',{app:app}).then(r=>r.json()).then(d=>{
@@ -2260,7 +2585,18 @@ function hwActive(){
     if(a&&(a.tagName==='TEXTAREA'||a.tagName==='INPUT'))return false;
     return true;
 }
+let sawRealKey=false, kbOffered=false;
 document.addEventListener('keydown',e=>{
+    // A real key press means this device has a physical keyboard -> it should behave
+    // like a computer, not like the phone remote (#26).
+    if(ok&&e.isTrusted&&!sawRealKey&&viewMode!=='tablet'){
+        sawRealKey=true;
+        if((navigator.maxTouchPoints||0)>0&&!kbOffered){
+            kbOffered=true;
+            setMode('tablet');
+            document.getElementById('st').innerText='⌨️ Keyboard found — switched to tablet view';
+        }
+    }
     if(!hwActive())return;
     const mod=e.ctrlKey||e.altKey||e.metaKey;
     if(mod&&e.key.length===1){
@@ -2289,7 +2625,73 @@ function sendT2(){
     P('/api/type',{text:v}).then(()=>{document.getElementById('st').innerText='Sent!';document.getElementById('t2').value=''});
 }
 function sendCtrlAltDel(){P('/api/combo',{combo:'ctrl_shift_esc'}).then(()=>document.getElementById('st').innerText='Task Manager')}
-function startScr(){rScr();scrT=setInterval(rScr,800);setInterval(pollInbox,2500);pollInbox()}
+// ---- the PC's real mouse pointer, drawn over the mirror (#26)
+// The picture alone has no pointer in it, so without this you cannot see the PC mouse.
+function drawPcCursor(c){
+    const cur=document.getElementById('pcCursor'), img=document.getElementById('sImg');
+    if(!cur||!img)return;
+    if(!c||!c.visible){cur.style.display='none';return}
+    const r=img.getBoundingClientRect(), box=img.parentElement.getBoundingClientRect();
+    const natW=img.naturalWidth||r.width, natH=img.naturalHeight||r.height;
+    const scale=Math.min(r.width/natW,r.height/natH);
+    const dispW=natW*scale, dispH=natH*scale;
+    const offX=(r.width-dispW)/2, offY=(r.height-dispH)/2;
+    // pct_x/pct_y are percentages of the mirrored display, so letterbox first
+    const px=offX+(c.pct_x/100)*dispW+(r.left-box.left);
+    const py=offY+(c.pct_y/100)*dispH+(r.top-box.top);
+    cur.style.display='block';
+    cur.style.left=px+'px';
+    cur.style.top=py+'px';
+    cur.className=c.in_view?'':'off';   // dimmed when the mouse is on another display
+}
+let lastPcCursor=null, pcPulseT=null, pcWarned=false;
+function showPcWarning(msg){
+    const w=document.getElementById('pcWarn');
+    if(!w||pcWarned)return;
+    pcWarned=true;
+    w.innerText='\u26A0\uFE0F '+msg;
+    w.style.display='block';
+}
+function hidePcWarning(){
+    const w=document.getElementById('pcWarn');
+    if(w)w.style.display='none';
+    pcWarned=false;
+}
+function pollCursor(){
+    if(!ok)return;
+    if(viewKind!=='tablet'&&!ballOn)return;
+    G('/api/cursor?monitor='+localMon).then(r=>r.json()).then(d=>{
+        if(!d.cursor)return;
+        if(d.mouse===false)showPcWarning('This PC cannot be controlled yet \u2014 the input driver is missing on the PC.');
+        else if(d.mouse===true&&pcWarned)hidePcWarning();
+        if(viewKind==='tablet')drawPcCursor(d.cursor);
+        // The PC's own mouse moved -> flash the ball. This is the "at the same time" part:
+        // the tablet's ball and the PC's real mouse drive one and the same cursor (#27).
+        if(lastPcCursor&&d.cursor.visible&&(d.cursor.x!==lastPcCursor.x||d.cursor.y!==lastPcCursor.y)){
+            const b=document.getElementById('mouseBall');
+            if(b){
+                b.classList.add('pc-moved');
+                clearTimeout(pcPulseT);
+                pcPulseT=setTimeout(()=>b.classList.remove('pc-moved'),260);
+            }
+        }
+        lastPcCursor=d.cursor.visible?{x:d.cursor.x,y:d.cursor.y}:null;
+    }).catch(()=>{});
+}
+// ---- stale cached page guard: if the PC runs a newer version, reload (#26)
+const PAGE_VERSION="__VERSION__";
+function checkPageVersion(){
+    fetch('/api/version',{cache:'no-store'}).then(r=>r.json()).then(d=>{
+        if(d.version&&PAGE_VERSION&&d.version!==PAGE_VERSION){
+            try{if('caches' in window)caches.keys().then(ks=>ks.forEach(k=>caches.delete(k)))}catch(e){}
+            location.reload(true);
+        }
+    }).catch(()=>{});
+}
+setTimeout(checkPageVersion,1500);
+function startScr(){rScr();scrT=setInterval(rScr,viewKind==='tablet'?450:800);
+    setInterval(pollInbox,2500);pollInbox();
+    setInterval(pollCursor,180)}
 function rScr(){
     if(!ok)return;
     fetch(screenUrl(),{headers:{'X-Auth-Token':authToken}}).then(r=>r.json()).then(d=>{
@@ -2300,6 +2702,7 @@ function rScr(){
             document.getElementById('noS').style.display='none';
             if(isFull)document.getElementById('fsImg').src=src;
             if(d.monitor)mirrorMon=d.monitor;
+            if(d.cursor)drawPcCursor(d.cursor);
             fc++;const now=Date.now();
             if(now-ft>3000){document.getElementById('mFps').innerText=(fc/((now-ft)/1000)).toFixed(1)+' fps';fc=0;ft=now}
         }else{document.getElementById('sImg').style.display='none';document.getElementById('noS').style.display='block'}
@@ -2327,16 +2730,40 @@ function showRipple(imgEl, clientX, clientY){
     setTimeout(()=>rip.style.display='none',400);
 }
 function bindMirror(imgEl, isFs){
-    let downX=0,downY=0,downT=0,moved=false,lastX=0,lastY=0,pinchD=0;
+    let downX=0,downY=0,downT=0,moved=false,lastX=0,lastY=0,pinchD=0,held=false;
+    let holdTimer=null, fallbackTap=null, lastPointerUpT=0;
+    // A tap must click — always, in every view, wherever you touch the picture (#27).
+    function tapClick(clientX, clientY){
+        const c=imgTapCoords(imgEl,clientX,clientY);
+        const body={x:c.x,y:c.y,button:'left'};
+        if(viewKind==='tablet')body.monitor=localMon;
+        P('/api/click',body);
+        showRipple(imgEl,clientX,clientY);
+        const st=document.getElementById('st');if(st)st.innerText='\uD83D\uDC46 Clicked';
+    }
     imgEl.addEventListener('pointerdown',e=>{
-        imgEl.setPointerCapture(e.pointerId);
-        downX=e.clientX;downY=e.clientY;downT=Date.now();moved=false;lastX=e.clientX;lastY=e.clientY;
-        if(e.isPrimary===false){pinchD=0}
+        if(e.pointerType==='touch'&&e.isPrimary===false){pinchD=0;held=false;clearTimeout(holdTimer);return}
+        try{imgEl.setPointerCapture(e.pointerId)}catch(err){}
+        downX=e.clientX;downY=e.clientY;downT=Date.now();moved=false;held=false;
+        lastX=e.clientX;lastY=e.clientY;
+        clearTimeout(fallbackTap);
+        // press and hold the picture = right click
+        clearTimeout(holdTimer);
+        holdTimer=setTimeout(()=>{
+            if(!moved){
+                held=true;
+                const c=imgTapCoords(imgEl,e.clientX,e.clientY);
+                const body={x:c.x,y:c.y,button:'right'};
+                if(viewKind==='tablet')body.monitor=localMon;
+                P('/api/click',body);
+                if(navigator.vibrate)navigator.vibrate(25);
+            }
+        },550);
     });
     imgEl.addEventListener('pointermove',e=>{
         if(!downT)return;
         const dx=e.clientX-lastX, dy=e.clientY-lastY;
-        if(Math.abs(e.clientX-downX)+Math.abs(e.clientY-downY)>10)moved=true;
+        if(Math.abs(e.clientX-downX)+Math.abs(e.clientY-downY)>18){moved=true;clearTimeout(holdTimer)}
         if(moved){
             // Drag = move the real mouse (relative). In tablet mode it is scaled to the
             // display on screen and can travel across the whole desktop (#24).
@@ -2349,18 +2776,25 @@ function bindMirror(imgEl, isFs){
         lastX=e.clientX;lastY=e.clientY;
     });
     imgEl.addEventListener('pointerup',e=>{
+        clearTimeout(holdTimer);
         if(!downT)return;
         const dt=Date.now()-downT;
-        if(!moved&&dt<500){
-            const c=imgTapCoords(imgEl,e.clientX,e.clientY);
-            const body={x:c.x,y:c.y,button:'left'};
-            if(viewKind==='tablet')body.monitor=localMon;   // land on the tablet's own display (#24)
-            P('/api/click',body);
-            if(!isFs)showRipple(imgEl,e.clientX,e.clientY);
-            document.getElementById('st').innerText='👆 Clicked';
+        if(!moved&&!held&&dt<800){
+            tapClick(e.clientX,e.clientY);          // land on the tablet's own display (#24)
         }
+        lastPointerUpT=Date.now();                  // so the touch fallback never double-fires (#27)
         downT=0;
     });
+    imgEl.addEventListener('pointercancel',()=>{clearTimeout(holdTimer);downT=0;moved=false});
+    // Belt and braces: some tablets deliver a touch without any pointer events at all.
+    // Only used when pointerup never happened — otherwise every tap would click twice (#27).
+    imgEl.addEventListener('touchend',e=>{
+        if(moved||held||downT)return;
+        if(Date.now()-lastPointerUpT<800)return;    // pointer events already handled this tap
+        const t=e.changedTouches&&e.changedTouches[0];
+        if(!t)return;
+        tapClick(t.clientX,t.clientY);
+    },{passive:true});
     imgEl.addEventListener('dblclick',e=>{
         const c=imgTapCoords(imgEl,e.clientX,e.clientY);
         const body={x:c.x,y:c.y,button:'double'};
@@ -2385,6 +2819,113 @@ function bindMirror(imgEl, isFs){
         }
     },{passive:false});
 }
+// ================= THE MOUSE BALL: one mouse, tablet + PC at the same time (#27) =================
+// It drives the very same PC cursor the PC's own mouse drives, so both work together
+// with nothing to switch. The PC cursor is drawn live on this screen, and the ball
+// flashes yellow whenever the PC's real mouse moves — you can see both at once.
+const BALL_GAIN={slow:1.4,normal:2.4,fast:4.0};
+let ballOn=(localStorage.getItem('pcr_ball')!=='0'), ballSpeed=(localStorage.getItem('pcr_ball_speed')||'normal');
+function applyBall(){
+    document.body.classList.toggle('ball-on',ballOn&&ok);
+}
+function saveSetting(key,value){
+    return P('/api/setting',{key:key,value:value}).catch(()=>{});
+}
+function setBall(on){ballOn=!!on;localStorage.setItem('pcr_ball',on?'1':'0');applyBall();
+    saveSetting('mouse_ball',!!on);paintBallUi()}
+function setBallSpeed(sp){ballSpeed=sp;localStorage.setItem('pcr_ball_speed',sp);
+    saveSetting('ball_speed',sp);paintBallUi()}
+function paintBallUi(){
+    const c=document.getElementById('ballEnable');if(c)c.checked=ballOn;
+    document.querySelectorAll('#ballSpeedBtns .b').forEach(b=>b.classList.toggle('on',b.dataset.sp===ballSpeed));
+}
+(function(){
+    const ball=document.getElementById('mouseBall');
+    if(!ball)return;
+    let mode=null, sx=0, sy=0, lastX=0, lastY=0, moved=false, downT=0;
+    let holdT=null, holdFired=false, tapT=null, lastTap=0, grip=false;
+    let twoTouch=false, pinchY=0;
+
+    function gain(){return BALL_GAIN[ballSpeed]||BALL_GAIN.normal}
+    function movePcMouse(dxPx,dyPx){
+        // Finger travel -> PC mouse travel, in percent of the display on screen.
+        const img=document.getElementById('sImg');
+        const r=img.getBoundingClientRect();
+        const w=r.width||window.innerWidth, h=r.height||window.innerHeight;
+        const g=gain();
+        P('/api/move',{dx:parseFloat((dxPx/w*100*g).toFixed(3)),
+                       dy:parseFloat((dyPx/h*100*g).toFixed(3)),
+                       monitor:(viewKind==='tablet'?localMon:undefined)});
+    }
+    function clickPc(btn){P('/api/click',{button:btn}).then(()=>{
+        const st=document.getElementById('st');if(st)st.innerText='🖱️ '+btn;
+    }).catch(()=>{})}
+
+    ball.addEventListener('pointerdown',e=>{
+        if(e.pointerType==='touch'&&e.isPrimary===false){twoTouch=true;pinchY=e.clientY;clearTimeout(holdT);return}
+        grip=(e.target.id==='ballGrip');
+        if(e.target.id==='ballBtn'){clickPc('right');return}
+        ball.setPointerCapture(e.pointerId);
+        mode='ball';sx=e.clientX;sy=e.clientY;lastX=e.clientX;lastY=e.clientY;
+        downT=Date.now();moved=false;holdFired=false;
+        ball.classList.add('moving');
+        if(!grip){
+            clearTimeout(holdT);
+            holdT=setTimeout(()=>{holdFired=true;clickPc('right');
+                if(navigator.vibrate)navigator.vibrate(25)},550);   // hold = right click
+        }
+        e.preventDefault();
+    });
+    ball.addEventListener('pointermove',e=>{
+        if(twoTouch){                                   // two fingers on the ball = scroll
+            const dy=e.clientY-pinchY;pinchY=e.clientY;
+            if(Math.abs(dy)>1)P('/api/scroll',{dy:parseFloat((dy/3).toFixed(1))});
+            e.preventDefault();return;
+        }
+        if(mode!=='ball')return;
+        const dx=e.clientX-lastX, dy=e.clientY-lastY;
+        if(Math.abs(e.clientX-sx)+Math.abs(e.clientY-sy)>6){moved=true;clearTimeout(holdT)}
+        if(grip){                                       // the grip repositions the ball itself
+            const r=ball.getBoundingClientRect();
+            const nx=Math.max(4,Math.min(window.innerWidth-r.width-4,r.left+dx));
+            const ny=Math.max(4,Math.min(window.innerHeight-r.height-4,r.top+dy));
+            ball.style.left=nx+'px';ball.style.top=ny+'px';ball.style.right='auto';ball.style.bottom='auto';
+            try{localStorage.setItem('pcr_ball_pos',JSON.stringify({x:nx,y:ny}))}catch(err){}
+        }else if(moved){
+            movePcMouse(dx,dy);                          // drag the ball = move the PC mouse
+        }
+        lastX=e.clientX;lastY=e.clientY;
+        e.preventDefault();
+    });
+    ball.addEventListener('pointerup',e=>{
+        clearTimeout(holdT);
+        ball.classList.remove('moving');
+        if(twoTouch){twoTouch=false;mode=null;return}
+        if(mode!=='ball')return;
+        const wasGrip=grip;
+        mode=null;
+        if(wasGrip)return;
+        if(moved||holdFired)return;
+        const now=Date.now();
+        if(now-lastTap<300){                             // double tap = double click
+            clearTimeout(tapT);lastTap=0;clickPc('double');return;
+        }
+        lastTap=now;
+        clearTimeout(tapT);
+        tapT=setTimeout(()=>{clickPc('left')},260);      // single tap = click (where the mouse is)
+        e.preventDefault();
+    });
+    ball.addEventListener('pointercancel',()=>{clearTimeout(holdT);clearTimeout(tapT);
+        ball.classList.remove('moving');mode=null;twoTouch=false});
+    // restore where the user left the ball
+    try{
+        const pos=JSON.parse(localStorage.getItem('pcr_ball_pos')||'null');
+        if(pos&&typeof pos.x==='number'){
+            ball.style.left=pos.x+'px';ball.style.top=pos.y+'px';ball.style.right='auto';ball.style.bottom='auto';
+        }
+    }catch(err){}
+})();
+
 bindMirror(document.getElementById('sImg'),false);
 bindMirror(document.getElementById('fsImg'),true);
 
@@ -2433,7 +2974,8 @@ def manifest():
 
 @app.route("/sw.js")
 def sw():
-    return app.response_class(SW_JS, mimetype='application/javascript')
+    # The cache name carries the version, so each release starts from a clean cache (#26).
+    return app.response_class(SW_JS.replace("__VER__", VERSION), mimetype='application/javascript')
 
 @app.route("/icon-192.png")
 def icon():
@@ -2663,6 +3205,17 @@ def api_setting():
     # Never allow changing the PIN via settings (#5).
     if k == "pin":
         return jsonify(ok=False, error="PIN cannot be changed via settings"), 403
+    # The mouse-ball options must always be writable, even for a settings file created by an
+    # older version that does not contain them yet (#27).
+    if k == "mouse_ball":
+        settings["mouse_ball"] = bool(v); save_settings(settings)
+        return jsonify(ok=True, key=k, value=settings[k])
+    if k == "ball_speed":
+        v = str(v).lower()
+        if v not in ("slow", "normal", "fast"):
+            return jsonify(ok=False, error="Speed must be slow, normal or fast"), 400
+        settings["ball_speed"] = v; save_settings(settings)
+        return jsonify(ok=True, key=k, value=settings[k])
     if k in settings and v is not None:
         # Validate resolution / monitor / update repo.
         if k == "resolution" and v not in RES_MAP:
@@ -2903,6 +3456,9 @@ def api_custom():
 @require_auth
 def api_click():
     d = get_json_safe()
+    if mouse is None:
+        # Never pretend the click landed — say why nothing happened (#27).
+        return jsonify(ok=False, error=INPUT_HELP), 503
     try:
         btn = d.get("button", "left")
         if "x" in d and "y" in d:
@@ -2932,6 +3488,8 @@ def api_click():
 def api_move():
     """Relative cursor move (touchpad drag). dx/dy are % of screen."""
     d = get_json_safe()
+    if mouse is None:
+        return jsonify(ok=False, error=INPUT_HELP), 503
     try:
         cx, cy = mouse.position
         if d.get("monitor") is not None:
@@ -2974,6 +3532,51 @@ def api_screen():
         except (TypeError, ValueError):
             mon = None
     return jsonify(**screen_frame(res, mon))
+
+@app.route("/api/cursor")
+@require_auth
+def api_cursor():
+    """Where the PC mouse is right now, so any device can show it and take over (#26)."""
+    mon = request.args.get("monitor")
+    try:
+        mon = int(mon) if mon is not None else None
+    except (TypeError, ValueError):
+        mon = None
+    return jsonify(ok=True, cursor=cursor_state(mon), mouse=mouse is not None,
+                   sharing=settings.get("share_mouse", False), edge=settings.get("share_mouse_edge", "right"))
+
+@app.route("/api/mouseshare", methods=["GET", "POST"])
+@require_auth
+def api_mouse_share():
+    """Turn mouse sharing between the PC screen and the tablet on/off (#26)."""
+    if request.method == "POST":
+        d = get_json_safe()
+        if "enabled" in d:
+            settings["share_mouse"] = bool(d.get("enabled"))
+        edge = d.get("edge")
+        if edge is not None:
+            edge = str(edge).lower()
+            if edge not in MOUSE_EDGES:
+                return jsonify(ok=False, error="Edge must be right, left, top or bottom"), 400
+            settings["share_mouse_edge"] = edge
+        if d.get("target") is not None:
+            try:
+                settings["share_mouse_target"] = int(d.get("target"))
+            except (TypeError, ValueError):
+                return jsonify(ok=False, error="Invalid target display"), 400
+        save_settings(settings)
+        log.info("Mouse sharing: %s (edge=%s, target=%s)", settings.get("share_mouse"),
+                 settings.get("share_mouse_edge"), settings.get("share_mouse_target"))
+    mons = list_monitors()
+    return jsonify(ok=True, enabled=settings.get("share_mouse", False),
+                   edge=settings.get("share_mouse_edge", "right"),
+                   target=settings.get("share_mouse_target", 2),
+                   can_share=len(mons) > 1, monitors=mons)
+
+@app.route("/api/version")
+def api_version():
+    """Used by the page to notice it is running an out-of-date cached copy (#26)."""
+    return jsonify(version=VERSION)
 
 @app.route("/api/monitors")
 @require_auth
@@ -3177,6 +3780,7 @@ def main():
 
     threading.Thread(target=monitor_connection, daemon=True).start()
     threading.Thread(target=run_share_hotkey, daemon=True).start()
+    threading.Thread(target=run_mouse_share, daemon=True).start()
     threading.Thread(target=run_flask, args=(args.host, args.port), daemon=True).start()
     time.sleep(2)
     if settings.get("background_mode", True) and not args.no_tray:
