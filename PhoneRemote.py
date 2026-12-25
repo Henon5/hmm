@@ -48,7 +48,7 @@ import py_compile
 import traceback
 from collections import defaultdict
 
-VERSION = "6.16"
+VERSION = "6.17"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -750,7 +750,7 @@ MONS_TTL = 10.0  # displays rarely change; stop creating a fresh mss session per
 # The cache is keyed by the mss module object: if the module object is ever swapped
 # (e.g. patched in tests), the cached list is ignored instead of serving stale data.
 
-def list_monitors():
+def list_monitors(force=False):
     """
     Every display attached to the PC, with its real position in the Windows desktop.
     Index 1 is the primary; higher indexes are additional screens (including a virtual
@@ -758,7 +758,7 @@ def list_monitors():
     """
     if HAS_SCREEN:
         with _mons_lock:
-            if _mons_cache["out"] is not None and _mons_cache.get("mss_id") == id(mss) and time.monotonic() - _mons_cache["ts"] < MONS_TTL:
+            if not force and _mons_cache["out"] is not None and _mons_cache.get("mss_id") == id(mss) and time.monotonic() - _mons_cache["ts"] < MONS_TTL:
                 return [dict(m) for m in _mons_cache["out"]]
     out = []
     if HAS_SCREEN:
@@ -1805,10 +1805,11 @@ _frame_raw = {}     # mon_idx -> (seq, monotonic_ts, size, bgra bytes)
 _frame_enc = {}     # (mon_idx, seq, size, qual) -> base64 JPEG str
 _frame_seq = [0]
 
-def cap_screen(res=None, monitor=None):
+def _frame_jpeg(res=None, monitor=None):
     """
-    Grab one frame. `res`/`monitor` let EACH device choose its own quality (#23), so a
-    tablet can watch 1080p while a phone watches 480p at the same time.
+    Grab one frame as raw JPEG bytes. `res`/`monitor` let EACH device choose its own
+    quality (#23), so a tablet can watch 1080p while a phone watches 480p at the same
+    time. Served base64-encoded by cap_screen (JSON API) or raw by /api/frame (#37).
     """
     if not HAS_SCREEN or not settings.get("screen_mirror", True):
         return None
@@ -1851,13 +1852,22 @@ def cap_screen(res=None, monitor=None):
         p = Image.frombytes('RGB', isize, bgra, 'raw', 'BGRX')
         p.thumbnail(size)
         b = io.BytesIO(); p.save(b, format='JPEG', quality=qual)
-        out = base64.b64encode(b.getvalue()).decode()
+        out = b.getvalue()   # raw JPEG bytes, cached (#37)
         with _frame_lock:
             _frame_enc[key] = out
         return out
     except Exception:
         log.exception("cap_screen failed")
         return None
+
+def frame_bytes(res=None, monitor=None):
+    """Raw JPEG bytes of one frame, from the same shared cache (#37)."""
+    return _frame_jpeg(res, monitor)
+
+def cap_screen(res=None, monitor=None):
+    """Base64 form of one frame for the JSON /api/screen API (#23, #37)."""
+    data = _frame_jpeg(res, monitor)
+    return base64.b64encode(data).decode() if data is not None else None
 
 def save_history(text, action="typed"):
     if not settings.get("save_history", True):
@@ -2420,7 +2430,7 @@ Fix the item above and wait a few seconds — this panel disappears by itself wh
 <button class="b g" onclick="pcHelper('virtual_display_page')">⬇️ Open the free driver page on the PC</button>
 <button class="b gr" onclick="pcHelper('display_settings')">🖥️ Open Windows display settings</button>
 </div>
-<button class="b gr" style="width:100%;margin-top:6px" onclick="loadMonitors()">🔄 Rescan displays</button>
+<button class="b gr" style="width:100%;margin-top:6px" onclick="loadMonitors(true)">🔄 Rescan displays</button>
 </details>
 </div>
 <div class="sec"><h3>🔗 Share between the PC and this device</h3>
@@ -2551,6 +2561,7 @@ let deviceKind=localStorage.getItem('pcr_device_kind')||'';        // phone | ta
 let viewMode=localStorage.getItem('pcr_view_mode')||'auto';        // auto | phone | tablet
 let viewKind='phone';                                              // the UI actually applied
 let localRes=localStorage.getItem('pcr_res')||'';                 // this device's own mirror quality
+let monExplicit=!!localStorage.getItem('pcr_monitor'); // did the user PICK a display? (#37)
 let localMon=parseInt(localStorage.getItem('pcr_monitor')||'1',10)||1; // which PC display this device IS (#24)
 // Session token survives browser restarts when this device is trusted (#21).
 let authToken=(localStorage.getItem('pcr_token')||sessionStorage.getItem('pcr_token')||'');
@@ -2889,13 +2900,14 @@ function downloadExe(){
     }).catch(()=>{st.innerText='Download failed'});
 }
 // --- which PC display this device IS (#24) ---
-function loadMonitors(){
-    G('/api/monitors').then(r=>r.json()).then(d=>{
+function loadMonitors(force){
+    G('/api/monitors'+(force?'?force=1':'')).then(r=>r.json()).then(d=>{
         const c=document.getElementById('monList'), info=document.getElementById('monInfo'), mb=document.getElementById('monBtns');
         if(!c)return;
         const mons=d.monitors||[];
         if(!mons.length){c.innerHTML='';if(mb)mb.style.display='none';if(info)info.innerText='No displays found.';return}
         if(!mons.some(m=>m.index===localMon))localMon=mons[0].index;
+        if(!monExplicit&&viewKind==='tablet'&&mons.length>1)localMon=mons[mons.length-1].index;   // a tablet becomes the extra screen by default (#37); an explicit pick always wins
         c.innerHTML=mons.map(m=>`<button class="b ${m.index===localMon?'g':'gr'}" onclick="setMonitor(${m.index})">${esc(m.name)}${m.primary?' ★':''}</button>`).join('');
         if(mb){mb.style.display=mons.length>1?'flex':'none';mb.innerHTML=mons.map(m=>`<button class="b ${m.index===localMon?'g':'gr'}" onclick="setMonitor(${m.index})">${esc(m.name)}${m.primary?' ★':''}</button>`).join('');}
         const m=mons.find(x=>x.index===localMon)||mons[0];
@@ -2991,7 +3003,7 @@ function pcHelper(app){
     }).catch(()=>{});
 }
 function setMonitor(i){
-    localMon=parseInt(i,10)||1;localStorage.setItem('pcr_monitor',String(localMon));
+    localMon=parseInt(i,10)||1;monExplicit=true;localStorage.setItem('pcr_monitor',String(localMon));
     loadMonitors();updateTabletHint();
     P('/api/device',{device_type:deviceKind,mode:viewMode,monitor:localMon}).then(r=>r.json()).then(()=>{
         document.getElementById('st').innerText='This device is Display '+localMon;
@@ -3132,6 +3144,12 @@ function screenUrl(){
     if(localRes)q.push('res='+encodeURIComponent(localRes));
     if(viewKind==='tablet')q.push('monitor='+localMon);   // the tablet shows THAT display (#24)
     return '/api/screen'+(q.length?'?'+q.join('&'):'');
+}
+function frameUrl(){
+    const q=[];
+    if(localRes)q.push('res='+encodeURIComponent(localRes));
+    if(viewKind==='tablet')q.push('monitor='+localMon);   // the tablet shows THAT display (#24)
+    return '/api/frame'+(q.length?'?'+q.join('&'):'');   // binary JPEG frames (#37)
 }
 // --- Physical keyboard capture (tablet mode) (#23) ---
 // Printable characters are batched into one /api/type call; special keys go through /api/key
@@ -3304,33 +3322,41 @@ function rScr(){
         clearTimeout(scrTimer);scrTimer=setTimeout(rScr,frameGap())};
     clearTimeout(scrTimer);
     scrTimer=setTimeout(done,4000);                // safety net if a frame/onload never arrives
-    fetch(screenUrl(),{headers:{'X-Auth-Token':authToken},cache:'no-store'}).then(r=>r.json()).then(d=>{
-        if(gen!==scrGen||seq!==scrSeq)return;      // stale frame (monitor/res changed): drop it (#30)
-        if(scrFail>0){scrFail=0;const _o=document.getElementById('connOverlay');if(_o)_o.style.display='none';}  // PC reachable again (#36)
-        if(!d.img){
+    fetch(frameUrl(),{headers:{'X-Auth-Token':authToken},cache:'no-store'}).then(r=>{
+        if(r.status===503){   // PC reachable, mirror just off/unavailable: #noS message, not the conn panel (#37)
+            if(gen!==scrGen||seq!==scrSeq)return 'stale';
+            scrFail=0;const _o=document.getElementById('connOverlay');if(_o)_o.style.display='none';
             document.getElementById('sImg').style.display='none';
             document.getElementById('noS').style.display='block';
-            done();return;
+            done();return 'handled';
         }
+        if(!r.ok)throw new Error('frame '+r.status);
+        return r.blob();
+    }).then(blob=>{
+        if(!blob||blob==='stale'||blob==='handled')return;
+        if(gen!==scrGen||seq!==scrSeq)return;      // stale frame (monitor/res changed): drop it (#30)
+        if(scrFail>0){scrFail=0;const _o=document.getElementById('connOverlay');if(_o)_o.style.display='none';}  // PC reachable again (#36)
         // Render ONLY after the new frame has actually loaded (#30): decode into a
         // scratch Image first, swap it in on onload, and only then request the next
         // frame. A slow decode can therefore never stack overlapping frames/flicker.
+        // Transport is binary JPEG (#37): no base64/JSON decode per frame.
+        const url=URL.createObjectURL(blob);
         const pre=new Image();
         pre.onload=()=>{
-            if(settled||gen!==scrGen||seq!==scrSeq)return;   // superseded while decoding: drop
-            const src=pre.src;
-            document.getElementById('sImg').src=src;
+            if(settled||gen!==scrGen||seq!==scrSeq){URL.revokeObjectURL(url);return;}   // superseded while decoding: drop
+            const old=document.getElementById('sImg').src;
+            document.getElementById('sImg').src=url;
             document.getElementById('sImg').style.display='block';
             document.getElementById('noS').style.display='none';
-            if(isFull)document.getElementById('fsImg').src=src;
-            if(d.monitor)mirrorMon=d.monitor;
-            if(d.cursor)drawPcCursor(d.cursor);
+            if(isFull)document.getElementById('fsImg').src=url;
+            if(old&&old.indexOf('blob:')===0)URL.revokeObjectURL(old);
+            G('/api/cursor?monitor='+localMon).then(r=>r.json()).then(cd=>{if(cd.cursor)drawPcCursor(cd.cursor)}).catch(()=>{});   // PC mouse overlay rides its own tiny call (#37)
             fc++;const now=Date.now();
             if(now-ft>3000){document.getElementById('mFps').innerText=(fc/((now-ft)/1000)).toFixed(1)+' fps';fc=0;ft=now}
             done();                                        // next frame starts only now (#30)
         };
-        pre.onerror=()=>{done()};                          // undecodable frame: skip, keep looping
-        pre.src='data:image/jpeg;base64,'+d.img;
+        pre.onerror=()=>{URL.revokeObjectURL(url);done()};   // undecodable frame: skip, keep looping
+        pre.src=url;
     }).catch(()=>{
         scrFail++;                              // PC unreachable: say so instead of freezing silently (#36)
         if(scrFail>=3){const _o=document.getElementById('connOverlay');if(_o)_o.style.display='flex';}
@@ -4302,6 +4328,27 @@ def api_screen():
             mon = None
     return jsonify(**screen_frame(res, mon))
 
+@app.route("/api/frame")
+@require_auth
+def api_frame():
+    """Raw JPEG frame (binary) from the shared cache — no base64/JSON overhead (#37)."""
+    res = request.args.get("res")
+    mon = request.args.get("monitor")
+    if res is not None and res not in RES_MAP:
+        res = None
+    if mon is not None:
+        try:
+            mon = int(mon)
+        except (TypeError, ValueError):
+            mon = None
+    data = frame_bytes(res, mon)
+    if data is None:
+        return "screen unavailable", 503, {"X-Screen-Off": "1", "Cache-Control": "no-store"}
+    resp = app.make_response(data)
+    resp.mimetype = "image/jpeg"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
 @app.route("/api/cursor")
 @require_auth
 def api_cursor():
@@ -4353,7 +4400,7 @@ def api_version():
 @require_auth
 def api_monitors():
     """The PC's displays — the tablet picks which one it IS (#24)."""
-    return jsonify(ok=True, monitors=list_monitors(),
+    return jsonify(ok=True, monitors=list_monitors(force=request.args.get("force") in ("1", "true")),
                    current=settings.get("monitor", 1), resolutions=list(RES_MAP.keys()))
 
 @app.route("/api/update", methods=["POST"])
@@ -4527,6 +4574,30 @@ def run_cli_command(args):
         return True
     return False
 
+def keep_displays_awake():
+    """While a device is watching, stop Windows powering displays off (#37).
+
+    Virtual displays (VDD) can blank on idle power timeouts mid-session; holding a
+    display-required state only while someone is connected avoids that without
+    keeping the laptop awake forever. Windows-only; a no-op everywhere else.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+        kern = ctypes.windll.kernel32
+        while True:
+            with device_lock:
+                watching = len(connected_devices) > 0
+            if watching:
+                kern.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+            else:
+                kern.SetThreadExecutionState(ES_CONTINUOUS)
+            time.sleep(15)
+    except Exception:
+        return
+
 def main():
     global SERVER_IP, SERVER_IPS, SERVER_PORT, PIN
     log.info("Phone Remote v%s starting (admin=%s).", VERSION, _is_admin())
@@ -4564,6 +4635,7 @@ def main():
         return
 
     threading.Thread(target=monitor_connection, daemon=True).start()
+    threading.Thread(target=keep_displays_awake, daemon=True).start()
     threading.Thread(target=run_share_hotkey, daemon=True).start()
     threading.Thread(target=run_mouse_share, daemon=True).start()
     threading.Thread(target=run_flask, args=(args.host, args.port), daemon=True).start()
