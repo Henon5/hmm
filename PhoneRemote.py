@@ -731,8 +731,10 @@ def set_device_cookie(resp, raw_key):
 
 # ---------------------------------------------------------------- displays / second screen (#24)
 _mons_lock = threading.Lock()
-_mons_cache = {"ts": 0.0, "out": None}
-MONS_TTL = 10.0  # displays rarely change; stop creating a fresh mss session per frame (#35)
+_mons_cache = {"ts": 0.0, "out": None, "mss_id": None}
+MONS_TTL = 10.0  # displays rarely change; stop creating a fresh mss session per frame (#35).
+# The cache is keyed by the mss module object: if the module object is ever swapped
+# (e.g. patched in tests), the cached list is ignored instead of serving stale data.
 
 def list_monitors():
     """
@@ -742,7 +744,7 @@ def list_monitors():
     """
     if HAS_SCREEN:
         with _mons_lock:
-            if _mons_cache["out"] is not None and time.monotonic() - _mons_cache["ts"] < MONS_TTL:
+            if _mons_cache["out"] is not None and _mons_cache.get("mss_id") == id(mss) and time.monotonic() - _mons_cache["ts"] < MONS_TTL:
                 return [dict(m) for m in _mons_cache["out"]]
     out = []
     if HAS_SCREEN:
@@ -763,6 +765,7 @@ def list_monitors():
         with _mons_lock:
             _mons_cache["ts"] = time.monotonic()
             _mons_cache["out"] = [dict(m) for m in out]
+            _mons_cache["mss_id"] = id(mss)
     return out
 
 def get_monitor(index):
