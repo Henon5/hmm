@@ -153,7 +153,8 @@ VERSION                   # Latest published version (read by the in-app update 
 .github/workflows/        # CI that builds PhoneRemote.exe and publishes releases.
 BuildEXE.bat              # One-click EXE builder (pinned deps, logs to build.log).
 GetUpdate.bat             # Rebuild after replacing PhoneRemote.py.
-requirements.txt          # Pinned Python dependencies.
+requirements.txt          # Pinned runtime Python dependencies.
+requirements-dev.txt      # Test/dev dependencies (adds pytest).
 tests/                    # pytest suite.
 PhoneRemote_settings.json # Local settings (git-ignored).
 PhoneRemote_history.txt   # Typed history (git-ignored).
@@ -163,6 +164,8 @@ PhoneRemote.log           # Runtime log (git-ignored).
 ## Tests
 
 ```bat
-pip install pytest
+pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
+
+73 tests cover LAN/IP detection, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
