@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.12 — 2026-12-25
+
+### Scan-to-connect QR, one-copy rule, Wi-Fi firewall clarity (#33)
+- **QR codes in the PC window:** the tray window now shows scan-me QR codes (one per address, labelled with the address) — point the tablet camera at the screen instead of typing a new `http://…` address every time the network/IP changes. (The in-page Settings QR remains for already-connected devices.)
+- **Two copies, explained:** starting a second copy while one is already running now detects it (`GET /api/version` probe) and says so in plain language — quit the tray copy, keep only ONE `PhoneRemote.exe`, then start again — instead of both dying silently over port 5000. The window title/status always shows the running version, so "update stuck on v6.5" means an old copy is the one running.
+- **Declining the admin prompt no longer vanishes the app:** elevation failure now logs the exact remedy (right-click EXE → Run as administrator once). Firewall-rule failures likewise log an error naming the public-Wi-Fi symptom and fix; the rule itself remains `profile=any` (Private+Public).
+- Still true by design: connections only work device-to-PC on the **same** network (home Wi-Fi, hotspot, office LAN). For reaching it from a *different* network/internet you need a private tunnel such as Tailscale (Settings → Internet access explains). A router with "AP/client isolation" also blocks device-to-device traffic on its Wi-Fi while a hotspot works — turn isolation off or use the hotspot.
+
+
 ## 6.11 — 2026-12-25
 
 ### Smoother picture, clearer mouse, steadier keyboard (#32)

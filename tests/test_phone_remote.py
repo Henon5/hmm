@@ -1657,3 +1657,24 @@ def test_key_catcher_refocuses_after_every_tap(client):
     assert "#keyCatcher{position:fixed;left:0;" in body
     assert "document.addEventListener('pointerup'" in body
     assert "document.addEventListener('touchend'" in body
+
+
+def test_running_version_probe_silent_when_nothing_listens():
+    import socket as _s
+    sock = _s.socket(); sock.bind(("127.0.0.1", 0)); free_port = sock.getsockname()[1]; sock.close()
+    assert pr.running_version(free_port) is None
+
+def test_firewall_rule_covers_any_profile(monkeypatch):
+    """Public Wi-Fi blocking was a real failure mode — the rule must be profile=any (#33)."""
+    calls = []
+    class R: returncode = 0; stderr = b""
+    monkeypatch.setattr(pr.sys, "platform", "win32")
+    monkeypatch.setattr(pr.subprocess, "run", lambda *a, **k: calls.append(a[0]) or R())
+    pr.add_firewall_rule(5000)
+    flat = " ".join(str(x) for c in calls for x in c)
+    assert "delete" in flat and "profile=any" in flat and "localport=5000" in flat
+
+def test_tray_window_shows_qr_codes_and_single_instance_guard():
+    src = io.open(pr.__file__, encoding="utf-8").read()
+    assert "Scan with tablet camera" in src and "PhotoImage" in src
+    assert "is ALREADY running on port" in src and "profile=any" in src
