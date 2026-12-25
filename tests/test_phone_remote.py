@@ -1349,6 +1349,13 @@ def test_screen_frames_never_overlap(client):
     assert "scrBusy" in body and "if(scrBusy)return;" in body
     assert "function restartScreenLoop()" in body
     assert "scrGen" in body and "gen!==scrGen" in body
+    # v6.9 (#30): the next frame is requested only after the previous frame's onload,
+    # via a scratch Image; superseded frames (monitor/resolution change) are dropped.
+    assert "const pre=new Image();" in body
+    assert "pre.onload=()=>{" in body
+    assert "seq!==scrSeq" in body
+    onload_at = body.index("pre.onload=()=>{")
+    assert body.index("next frame starts only now", onload_at) > onload_at
     assert "setInterval(rScr" not in body, "frames must be chained, not fired on a fixed timer"
 
 def test_screen_quality_setting(client, monkeypatch):
@@ -1417,3 +1424,205 @@ def test_input_is_logged_so_you_can_see_it_arrive(client, monkeypatch, caplog):
 def test_page_has_quality_controls(client):
     body = client.get("/").data.decode("utf-8")
     assert "Picture quality" in body and "setQuality('smooth')" in body and "logInputChk" in body
+
+
+# ================================================================ v6.8 #29 lossless code transfer
+import base64 as _b64
+import hashlib as _hashlib
+
+SAMPLE_CODE = ("def f():  \r\n"
+               "\treturn 'café <>& \"q\" `tick`'\r\n"
+               "\r\n"
+               "# trailing spaces   \n"
+               "last-no-newline")
+
+def _sha(b):
+    return _hashlib.sha256(b).hexdigest()
+
+def _code_h():
+    return {"X-Auth-Token": pr.issue_token()}
+
+def _raw_chunk(tid, index, total, data, total_sha=None):
+    raw = data.encode('utf-8')
+    p = {"transfer_id": tid, "index": index, "total": total, "data": data,
+         "byte_length": len(raw), "sha256": _sha(raw)}
+    if total_sha:
+        p["total_sha256"] = total_sha
+    return p
+
+def _envelope(tid, index, total, payload, total_sha=None):
+    raw = payload.encode('utf-8')
+    hdr = "[[PART %d/%d | id=%s | bytes=%d | sha256=%s" % (index, total, tid, len(raw), _sha(raw))
+    if total_sha:
+        hdr += " | total_sha256=%s" % total_sha
+    return hdr + "]]\n" + payload + "\n[[END_PART]]"
+
+def test_fingerprint_is_exact_mixed_endings_and_symbols():
+    raw = SAMPLE_CODE.encode('utf-8')
+    fp = pr.code_fingerprint(raw)
+    assert fp == {"sha256": _sha(raw), "byte_length": len(raw),
+                  "line_count": 5, "line_ending": "MIXED"}
+    assert pr.code_fingerprint("a\r\nb\r\n")["line_ending"] == "CRLF"
+    assert pr.code_fingerprint("a\nb")["line_ending"] == "LF"
+    assert pr.code_fingerprint("a\nb")["line_count"] == 2
+    assert pr.code_fingerprint("") == {"sha256": _sha(b""), "byte_length": 0,
+                                       "line_count": 0, "line_ending": "NONE"}
+    assert pr.code_fingerprint("one line")["line_count"] == 1
+
+def test_fingerprint_never_normalizes_unicode():
+    composed = "café"          # é as one code point
+    decomposed = "cafe\u0301"  # e + combining accent: same look, different bytes
+    a, b = pr.code_fingerprint(composed), pr.code_fingerprint(decomposed)
+    assert a["sha256"] != b["sha256"] and b["byte_length"] == a["byte_length"] + 1
+    # smart quotes/dashes stay exactly what they are — never replaced by ASCII
+    assert pr.code_fingerprint("\u201cquote\u201d \u2014 dash")["byte_length"] == \
+        len("\u201cquote\u201d \u2014 dash".encode('utf-8'))
+
+def test_fingerprint_route_agrees_with_bytes(client):
+    h = _code_h()
+    raw = SAMPLE_CODE.encode('utf-8')
+    r = client.post("/api/code/fingerprint", json={"text": SAMPLE_CODE}, headers=h)
+    assert r.status_code == 200 and r.get_json()["sha256"] == _sha(raw)
+    # the same bytes via base64 (the CRLF-safe path through a browser textarea)
+    r = client.post("/api/code/fingerprint",
+                    json={"data_b64": _b64.b64encode(raw).decode('ascii')}, headers=h)
+    assert r.status_code == 200 and r.get_json()["byte_length"] == len(raw)
+    assert client.post("/api/code/fingerprint", json={"data_b64": "!!!"}, headers=h).status_code == 400
+    assert client.post("/api/code/fingerprint", json={}, headers=h).status_code == 400
+    assert client.post("/api/code/fingerprint", json={"text": SAMPLE_CODE}).status_code == 401
+
+def test_chunk_roundtrip_out_of_order_is_byte_exact(client):
+    h = _code_h()
+    total_sha = _sha(SAMPLE_CODE.encode('utf-8'))
+    parts = [SAMPLE_CODE[:20], SAMPLE_CODE[20:55], SAMPLE_CODE[55:]]  # splits inside a CRLF too
+    for idx in (3, 1, 2):
+        r = client.post("/api/code/chunk",
+                        json=_raw_chunk("t29rt", idx, 3, parts[idx - 1], total_sha), headers=h)
+        assert r.status_code == 200, r.get_json()
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29rt"}, headers=h)
+    d = r.get_json()
+    assert r.status_code == 200 and d["ok"] is True
+    assert d["code"] == SAMPLE_CODE                      # byte-for-byte, nothing altered
+    assert d["sha256"] == total_sha and d["byte_length"] == len(SAMPLE_CODE.encode('utf-8'))
+    # a consumed transfer cannot be assembled twice
+    assert client.post("/api/code/assemble", json={"transfer_id": "t29rt"}, headers=h).status_code == 404
+
+def test_missing_part_is_refused_by_name_then_completes(client):
+    h = _code_h()
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29miss", 1, 2, "first"), headers=h).status_code == 200
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29miss"}, headers=h)
+    d = r.get_json()
+    assert r.status_code == 400 and d["ok"] is False
+    assert d["missing"] == [2] and "2" in d["error"]    # names the missing part, writes nothing
+    r = client.post("/api/code/status", json={"transfer_id": "t29miss"}, headers=h)
+    d = r.get_json()
+    assert r.status_code == 200 and d["received"] == [1] and d["missing"] == [2] and d["complete"] is False
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29miss", 2, 2, "-second"), headers=h).status_code == 200
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29miss"}, headers=h)
+    assert r.status_code == 200 and r.get_json()["code"] == "first-second"
+
+def test_corrupt_chunk_checksum_and_length_are_refused(client):
+    h = _code_h()
+    bad = _raw_chunk("t29bad", 1, 1, "hello")
+    bad["sha256"] = "0" * 64
+    r = client.post("/api/code/chunk", json=bad, headers=h)
+    assert r.status_code == 400 and "sha256 mismatch" in r.get_json()["error"]
+    bad2 = _raw_chunk("t29bad", 1, 1, "hello")
+    bad2["byte_length"] = 999
+    r = client.post("/api/code/chunk", json=bad2, headers=h)
+    assert r.status_code == 400 and "byte_length mismatch" in r.get_json()["error"]
+    # nothing was stored from the corrupt attempts
+    assert client.post("/api/code/status", json={"transfer_id": "t29bad"}, headers=h).status_code == 404
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29bad", 1, 1, "hello"), headers=h).status_code == 200
+
+def test_conflicting_duplicate_refused_identical_duplicate_ok(client):
+    h = _code_h()
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29dup", 1, 2, "aaa"), headers=h).status_code == 200
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29dup", 1, 2, "aaa"), headers=h).status_code == 200
+    r = client.post("/api/code/chunk", json=_raw_chunk("t29dup", 1, 2, "bbb"), headers=h)
+    assert r.status_code == 409 and "conflicting duplicate" in r.get_json()["error"]
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29dup", 2, 2, "ccc"), headers=h).status_code == 200
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29dup"}, headers=h)
+    assert r.get_json()["code"] == "aaaccc"   # the first version wins, never a silent merge
+
+def test_total_sha256_mismatch_refuses_and_keeps_parts(client):
+    h = _code_h()
+    client.post("/api/code/chunk", json=_raw_chunk("t29tot", 1, 1, "payload"), headers=h)
+    r = client.post("/api/code/assemble",
+                    json={"transfer_id": "t29tot", "total_sha256": "f" * 64}, headers=h)
+    assert r.status_code == 400 and "total_sha256 mismatch" in r.get_json()["error"]
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29tot"}, headers=h)
+    assert r.status_code == 200 and r.get_json()["code"] == "payload"   # parts were kept
+
+def test_envelope_out_of_order_crlf_trailing_spaces_prose_ignored(client):
+    h = _code_h()
+    p1 = "line one   \r\n\tindented <>& \"q\"\r\n"   # trailing spaces + CRLF + tab
+    p2 = ""                                          # empty chunk is legal
+    p3 = "café `code` — no trailing newline"
+    blob = (_envelope("t29env", 3, 3, p3) + "\nprose between Telegram messages\n"
+            + _envelope("t29env", 1, 3, p1) + "\n" + _envelope("t29env", 2, 3, p2))
+    r = client.post("/api/code/chunk", json={"text": blob}, headers=h)
+    d = r.get_json()
+    assert r.status_code == 200, d
+    assert d["transfers"][0]["complete"] is True and d["transfers"][0]["received"] == [1, 2, 3]
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29env"}, headers=h)
+    assert r.get_json()["code"] == p1 + p2 + p3
+
+def test_envelope_and_json_base64_chunks_are_byte_exact(client):
+    h = _code_h()
+    raw = "b64 café\r\nsecond line  \r\nthird".encode('utf-8')
+    half = len(raw) // 2   # may split a multi-byte character — bytes must still join exactly
+    for i, part in enumerate((raw[:half], raw[half:]), start=1):
+        env = ("[[PART %d/2 | id=t29b64 | bytes=%d | sha256=%s | encoding=b64 | total_sha256=%s]]\n%s\n[[END_PART]]"
+               % (i, len(part), _sha(part), _sha(raw), _b64.b64encode(part).decode('ascii')))
+        assert client.post("/api/code/chunk", json={"text": env}, headers=h).status_code == 200
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29b64"}, headers=h)
+    assert r.get_json()["code"].encode('utf-8') == raw
+    # direct JSON base64 chunk (data_b64 field, no envelope)
+    p = {"transfer_id": "t29b64j", "index": 1, "total": 1, "encoding": "b64",
+         "data_b64": _b64.b64encode(raw).decode('ascii'),
+         "byte_length": len(raw), "sha256": _sha(raw)}
+    assert client.post("/api/code/chunk", json=p, headers=h).status_code == 200
+    r = client.post("/api/code/assemble", json={"transfer_id": "t29b64j"}, headers=h)
+    assert r.get_json()["code"].encode('utf-8') == raw
+
+def test_truncated_and_malformed_payloads_get_400_never_500(client):
+    h = _code_h()
+    no_end = "[[PART 1/2 | id=t29tr | bytes=3 | sha256=%s]]\nabc" % _sha(b"abc")
+    r = client.post("/api/code/chunk", json={"text": no_end}, headers=h)
+    assert r.status_code == 400 and "END_PART" in r.get_json()["error"]
+    assert client.post("/api/code/chunk", json={"text": "just some prose"}, headers=h).status_code == 400
+    for payload in ({"transfer_id": "t29mf", "index": 0, "total": 2, "data": "x", "sha256": _sha(b"x")},
+                    {"transfer_id": "t29mf", "index": "x", "total": 2, "data": "x", "sha256": _sha(b"x")},
+                    {"transfer_id": "t29mf", "index": 5, "total": 2, "data": "x", "sha256": _sha(b"x")},
+                    {"transfer_id": "bad id!", "index": 1, "total": 1, "data": "x", "sha256": _sha(b"x")},
+                    {"transfer_id": "t29mf", "index": 1, "total": 1, "data": ["x"], "sha256": _sha(b"x")},
+                    {"transfer_id": "t29mf", "index": 1, "total": 1, "data": "x"}):
+        r = client.post("/api/code/chunk", json=payload, headers=h)
+        assert r.status_code == 400, (payload, r.status_code, r.data)
+    assert client.post("/api/code/assemble", json={"transfer_id": "t29nope"}, headers=h).status_code == 404
+    assert client.post("/api/code/chunk", json=_raw_chunk("t29mf", 1, 1, "x")).status_code == 401
+
+def test_source_write_is_byte_exact_no_newline_translation(tmp_path):
+    raw = "# PhoneRemote\r\nVERSION = \"6.8\"  \r\n\r\ncafé <>&\t\ntrailing   ".encode('utf-8')
+    p = tmp_path / "PhoneRemote.py"
+    pr._write_exact(str(p), raw)
+    assert p.read_bytes() == raw
+
+def test_verify_code_script_inspect(tmp_path):
+    import verify_code as vc
+    raw = "a\r\nb  \r\n\r\ncafé".encode('utf-8')
+    a = tmp_path / "a.py"; a.write_bytes(raw)
+    b = tmp_path / "b.py"; b.write_bytes(raw)
+    c = tmp_path / "c.py"; c.write_bytes(raw.replace(b"\r\n", b"\n"))
+    ia, ib, ic = vc.inspect_file(str(a)), vc.inspect_file(str(b)), vc.inspect_file(str(c))
+    assert ia["sha256"] == ib["sha256"] and ia["eol"] == "CRLF" and ia["bytes"] == len(raw)
+    assert ia["lines"] == 4 and ic["eol"] == "LF" and ic["sha256"] != ia["sha256"]
+    assert vc.inspect_bytes(b"")["lines"] == 0 and vc.inspect_bytes(b"")["eol"] == "NONE"
+
+def test_code_transfer_ui_present(client):
+    body = client.get("/").data.decode("utf-8")
+    for needle in ('id="codePaste"', 'id="codeResult"', 'id="codeTid"', "codeAddChunks",
+                   "codeAssemble", "codeFingerprint", "/api/code/chunk", "/api/code/assemble",
+                   "[[END_PART]]", "Code transfers (lossless)"):
+        assert needle in body, needle

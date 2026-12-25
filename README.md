@@ -102,6 +102,26 @@ Settings -> **Share between the PC and this device**: send any link or text, or 
 
 Security: the browser can only reach files inside your own home folder — `..`, absolute paths, drive letters and symlinks pointing outside are refused — every request needs the session token, filenames are sanitised and transfers are capped at 200 MB.
 
+## Lossless code transfers (exact text, verified)
+
+Code pasted or transferred between devices/AIs must not change. Settings → **📋 Code transfers (lossless)** keeps text **byte-for-byte**: UTF-8 as-is (no normalization, no smart quotes/dashes), tabs/spaces, trailing spaces, blank lines and CRLF vs LF all preserved.
+
+- **🔍 Fingerprint** — shows the paste's `sha256`, byte length, line count and line ending. Compare with the sender's values: same sha256 = identical bytes.
+- **Large code, split anywhere** — send it as JSON chunks to `POST /api/code/chunk`, or paste Telegram-style envelopes (any order, prose between messages is ignored):
+
+  ```
+  [[PART 1/3 | id=mycode | bytes=1234 | sha256=<hex>]]
+  ...exact chunk text...
+  [[END_PART]]
+  ```
+
+  Add `| encoding=b64` (payload is base64) or `| total_sha256=<hex>` to seal the whole transfer. Use base64 chunks when exact CRLF must survive a browser textarea paste.
+- **✅ Assemble** refuses incomplete transfers and names the missing parts (e.g. "missing part(s) [2]") — nothing is saved half-way. Corrupt sha256/byte-length, conflicting duplicate parts and truncated chunks (no `[[END_PART]]`) are rejected with a clear error, never a crash and never a silent merge of unrelated files. The first version of a part always wins.
+- The assembled result shows its fingerprint again. `Copy result` copies the exact text.
+- Endpoints: `POST /api/code/fingerprint`, `POST /api/code/chunk`, `POST /api/code/status`, `POST /api/code/assemble` (all need the usual session token).
+- Pasting new `PhoneRemote.py` source in Settings → Update System is byte-exact too, and the PC window logs the installed file's sha256.
+- On the PC, `python verify_code.py original.py pasted.py` compares two files (bytes, lines, line endings, sha256) and exits 0 only on an exact match.
+
 ## The mouse ball — one mouse for the tablet and the PC at the same time
 
 A **mouse ball** floats on the tablet's screen. It moves the **same PC mouse your PC's own mouse moves** — there is nothing to switch on, and both work together. When the PC's real mouse moves, the ball **flashes yellow**, so you can see them working at the same time.
@@ -174,6 +194,7 @@ Now drag any window (a browser, a folder, a document) off the PC screen onto the
 | Monitor | Which display to mirror (1 = primary). |
 | Picture quality | Smooth / Balanced / Sharp. Choose **Smooth** if Wi-Fi flicker or stutter appears. |
 | Show taps & keys on the PC | Logs arriving clicks, moves, keys and typed-character counts in the PC window (typed content is not logged). |
+| Code transfers (lossless) | Fingerprint, receive and assemble exact code/chunks with sha256 verification (Settings section, not a tablet-view overlay). |
 
 ## Trusted devices (auto-login — no more PIN)
 
@@ -253,7 +274,7 @@ In all cases keep the PIN on and treat the tunnel URL like a password.
 | Screen says "Screen loading..." | `mss`/Pillow missing? `pip install -r requirements.txt`. Check `PhoneRemote.log` for `cap_screen failed`. |
 | Clicks land in the wrong place | Make sure you're tapping the *image* (not black bars). Fullscreen mode accounts for letterboxing. |
 | Physical keyboard does nothing on Android tablet | Tap the mirrored screen once so the page receives focus. Then type: the PC window should show `Input from ... this device is reaching the PC`. If no line appears, check you opened the PC's current IP/port on the same hotspot/Wi-Fi. |
-| Mirrored picture flickers/stutters | Open ⚙️ Settings → **Picture quality → Smooth**. Frame requests are chained so they cannot overlap; Smooth also sends smaller, lower-quality JPEGs. |
+| Mirrored picture flickers/stutters | Open ⚙️ Settings → **Picture quality → Smooth**. Frames are sequential: the next frame is requested only after the previous one has loaded (`onload`), stale frames after a monitor/resolution change are dropped, and Smooth also sends smaller, lower-quality JPEGs. |
 | Tablet still shows an old version after PC update | Close and reopen the page. The page now sends `no-store`; if an installed home-screen icon remains stale, delete it and add the page again. |
 | PIN rejected | PIN changed? Check the PC window (PIN is shown there). Too many failures → wait 60 s. |
 | App exits immediately | Declined UAC elevation? Run as Administrator, or `python PhoneRemote.py --no-admin`. Check `PhoneRemote.log`. |
@@ -276,6 +297,7 @@ python PhoneRemote.py --send-file Documents\report.pdf   :: offer a file to your
 
 ```
 PhoneRemote.py            # App (server + web UI + tray). Single-file for easy EXE builds.
+verify_code.py            # Compare two files byte-for-byte (sha256/bytes/lines/line endings).
 VERSION                   # Latest published version (read by the in-app update check).
 .github/workflows/        # CI that builds PhoneRemote.exe and publishes releases.
 BuildEXE.bat              # One-click EXE builder (pinned deps, logs to build.log).
@@ -295,4 +317,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-172 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+186 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

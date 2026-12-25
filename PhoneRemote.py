@@ -47,7 +47,7 @@ import urllib.request
 import py_compile
 from collections import defaultdict
 
-VERSION = "6.7"
+VERSION = "6.9"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -745,6 +745,277 @@ def log_input(kind, detail=""):
     else:
         log.debug("Input #%d from %s: %s %s", n, who, kind, detail)
 
+# ---------------------------------------------------------------- lossless code transfer (#29)
+# Code passed between devices / AIs must arrive byte-for-byte: exact UTF-8, exact
+# line endings, tabs, trailing spaces and blank lines intact. Nothing on this path
+# is normalized (no NFC/NFD), smart-quoted, entity-decoded or silently truncated.
+# Transfers are verified with sha256 per chunk AND overall, and an incomplete
+# transfer is REFUSED with the missing part numbers — never saved half-way (#29).
+MAX_CODE_BYTES = 10 * 1024 * 1024         # hard cap for one assembled transfer
+MAX_CODE_CHUNK_BYTES = 2 * 1024 * 1024    # hard cap for one chunk
+MAX_CODE_PARTS = 10000
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_TRANSFER_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+_PART_HEADER_RE = re.compile(r'\[\[PART\s+(\d+)\s*/\s*(\d+)\s*\|([^\]]*)\]\]')
+_code_transfers = {}
+_code_transfers_lock = threading.Lock()
+
+def code_fingerprint(data):
+    """
+    Fingerprint exact bytes: {sha256, byte_length, line_count, line_ending}.
+    `data` may be bytes or str (str is encoded as UTF-8 exactly as-is).
+    The data itself is never altered in any way.
+    """
+    if isinstance(data, str):
+        data = data.encode('utf-8')
+    raw = bytes(data)
+    crlf = raw.count(b'\r\n')
+    lf = raw.count(b'\n') - crlf
+    cr = raw.count(b'\r') - crlf
+    kinds = [name for name, n in (('CRLF', crlf), ('LF', lf), ('CR', cr)) if n]
+    ending = 'MIXED' if len(kinds) > 1 else (kinds[0] if kinds else 'NONE')
+    if not raw:
+        lines = 0
+    elif b'\n' in raw:
+        lines = raw.count(b'\n') + (0 if raw.endswith(b'\n') else 1)
+    elif b'\r' in raw:
+        lines = raw.count(b'\r') + (0 if raw.endswith(b'\r') else 1)
+    else:
+        lines = 1
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "byte_length": len(raw),
+            "line_count": lines, "line_ending": ending}
+
+def _chunk_bytes(data, encoding):
+    # Exact bytes for one chunk. Returns (bytes_or_None, error_or_None). No normalization, ever.
+    enc = str(encoding or 'raw').lower()
+    if enc in ('raw', 'utf8', 'utf-8', 'text'):
+        if not isinstance(data, str):
+            return None, "chunk data must be a string (or send encoding=b64 with base64 text)"
+        try:
+            return data.encode('utf-8'), None
+        except UnicodeEncodeError:
+            return None, "chunk data is not encodable as UTF-8 (lone surrogates?) — resend as encoding=b64"
+    if enc in ('b64', 'base64'):
+        if not isinstance(data, str):
+            return None, "base64 chunk data must be a string"
+        try:
+            return base64.b64decode(''.join(data.split()), validate=True), None
+        except Exception:
+            return None, "chunk data is not valid base64"
+    return None, "unknown encoding %r (use raw or b64)" % enc
+
+def _as_int(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    return None
+
+def _normalize_code_chunk(spec):
+    # Validate one chunk spec -> (chunk_or_None, error_or_None, http_status).
+    # chunk = {transfer_id, index, total, data(bytes), sha256, byte_length, total_sha256}
+    tid = spec.get('transfer_id') if spec.get('transfer_id') is not None else spec.get('id')
+    tid = str(tid or '').strip()
+    if not _TRANSFER_ID_RE.match(tid):
+        return None, "transfer_id must be 1-64 chars of A-Z a-z 0-9 _ - (got %r)" % tid, 400
+    index = _as_int(spec.get('index'))
+    total = _as_int(spec.get('total'))
+    if index is None or total is None:
+        return None, "part %s: index and total must be integers" % tid, 400
+    if total < 1 or total > MAX_CODE_PARTS:
+        return None, "part %s: total %d out of range (1..%d)" % (tid, total, MAX_CODE_PARTS), 400
+    if index < 1 or index > total:
+        return None, "part %s: index %d out of range 1..%d" % (tid, index, total), 400
+    encoding = spec.get('encoding')
+    data = spec.get('data')
+    if data is None and 'data_b64' in spec:
+        data = spec.get('data_b64')
+        encoding = encoding or 'b64'   # explicit encoding=b64 + data_b64 field both work (#29)
+    raw, err = _chunk_bytes(data, encoding)
+    if err:
+        return None, "part %s %d/%d: %s" % (tid, index, total, err), 400
+    if len(raw) > MAX_CODE_CHUNK_BYTES:
+        return None, "part %s %d/%d too large (%d bytes, max %d)" % (
+            tid, index, total, len(raw), MAX_CODE_CHUNK_BYTES), 413
+    want_len = _as_int(spec.get('byte_length') if spec.get('byte_length') is not None else spec.get('bytes'))
+    if spec.get('byte_length') is not None or spec.get('bytes') is not None:
+        if want_len is None:
+            return None, "part %s %d/%d: byte_length must be an integer" % (tid, index, total), 400
+        if want_len != len(raw):
+            return None, ("part %s %d/%d byte_length mismatch: header says %d bytes, "
+                          "data is %d bytes — refusing truncated/corrupt chunk") % (
+                              tid, index, total, want_len, len(raw)), 400
+    want_sha = str(spec.get('sha256') or '').strip().lower()
+    if not _SHA256_RE.match(want_sha):
+        return None, ("part %s %d/%d: sha256 missing or not 64 hex chars — "
+                      "refusing unverified chunk") % (tid, index, total), 400
+    got_sha = hashlib.sha256(raw).hexdigest()
+    if got_sha != want_sha:
+        return None, ("part %s %d/%d sha256 mismatch: header says %s, data hashes to %s "
+                      "— refusing corrupt chunk") % (tid, index, total, want_sha, got_sha), 400
+    want_total = spec.get('total_sha256') if spec.get('total_sha256') is not None else spec.get('overall_sha256')
+    total_sha = str(want_total).strip().lower() if want_total else None
+    if total_sha and not _SHA256_RE.match(total_sha):
+        return None, "part %s: total_sha256 must be 64 hex chars" % tid, 400
+    return {"transfer_id": tid, "index": index, "total": total, "data": raw,
+            "sha256": got_sha, "byte_length": len(raw), "total_sha256": total_sha}, None, 200
+
+def _transfer_view(tid):
+    st = _code_transfers.get(tid)
+    if not st:
+        return None
+    received = sorted(st['parts'])
+    missing = [i for i in range(1, st['total'] + 1) if i not in st['parts']]
+    return {"transfer_id": tid, "total": st['total'], "received": received,
+            "missing": missing, "complete": not missing,
+            "total_sha256": st.get('total_sha256')}
+
+def _store_code_chunks(chunks):
+    # Validate ALL chunks against stored state first, then commit — a bad chunk
+    # late in a batch must not leave a half-stored batch behind (#29).
+    with _code_transfers_lock:
+        planned = {}
+        def plan_for(tid):
+            if tid not in planned:
+                st = _code_transfers.get(tid)
+                planned[tid] = {"total": st['total'] if st else None,
+                                "total_sha256": st.get('total_sha256') if st else None,
+                                "parts": dict(st['parts']) if st else {}}
+            return planned[tid]
+        order = []
+        for c in chunks:
+            tid = c['transfer_id']
+            if tid not in order:
+                order.append(tid)
+            p = plan_for(tid)
+            if p['total'] is not None and p['total'] != c['total']:
+                return None, ("transfer %s: part %d says total=%d but earlier parts say "
+                              "total=%d — refusing to mix transfers" % (tid, c['index'], c['total'], p['total'])), 400
+            p['total'] = c['total']
+            if c.get('total_sha256'):
+                if p['total_sha256'] and p['total_sha256'] != c['total_sha256']:
+                    return None, "transfer %s: conflicting total_sha256 between parts — refusing" % tid, 400
+                p['total_sha256'] = c['total_sha256']
+            prev = p['parts'].get(c['index'])
+            if prev is not None and prev != c['data']:
+                return None, ("transfer %s: conflicting duplicate part %d (same index, "
+                              "different content) — refusing" % (tid, c['index'])), 409
+            p['parts'][c['index']] = c['data']
+        for tid in order:
+            p = planned[tid]
+            st = _code_transfers.get(tid)
+            if st is None:
+                while len(_code_transfers) >= 50:   # keep only recent transfers in memory
+                    oldest = min(_code_transfers, key=lambda k: _code_transfers[k].get('created', 0))
+                    _code_transfers.pop(oldest, None)
+                st = {"total": p['total'], "total_sha256": p['total_sha256'],
+                      "parts": {}, "created": time.time()}
+                _code_transfers[tid] = st
+            st['total'] = p['total']
+            if p['total_sha256']:
+                st['total_sha256'] = p['total_sha256']
+            st['parts'].update(p['parts'])
+        return [_transfer_view(t) for t in order], None, 200
+
+def _assemble_code_transfer(transfer_id, total_sha256=None):
+    # Returns (payload_dict, http_status). On failure NOTHING is consumed or
+    # written: the parts stay stored so the missing ones can still be sent (#29).
+    tid = str(transfer_id or '').strip()
+    if not _TRANSFER_ID_RE.match(tid):
+        return {"ok": False, "error": "transfer_id must be 1-64 chars of A-Z a-z 0-9 _ -"}, 400
+    want_total = str(total_sha256).strip().lower() if total_sha256 else None
+    if want_total and not _SHA256_RE.match(want_total):
+        return {"ok": False, "error": "total_sha256 must be 64 hex chars"}, 400
+    with _code_transfers_lock:
+        st = _code_transfers.get(tid)
+        if not st:
+            return {"ok": False, "transfer_id": tid,
+                    "error": "unknown transfer_id %r — no parts stored under this id" % tid}, 404
+        view = _transfer_view(tid)
+        if view['missing']:
+            return {"ok": False, "error": ("transfer %s is incomplete: missing part(s) %s "
+                    "of %d — nothing assembled or written. Send the missing part(s) and retry."
+                    % (tid, view['missing'], st['total'])), **view}, 400
+        size = sum(len(st['parts'][i]) for i in range(1, st['total'] + 1))
+        if size > MAX_CODE_BYTES:
+            return {"ok": False, "error": "assembled transfer too large (%d bytes, max %d)" % (
+                size, MAX_CODE_BYTES), **view}, 413
+        raw = b''.join(st['parts'][i] for i in range(1, st['total'] + 1))
+        fp = code_fingerprint(raw)
+        expected = want_total or st.get('total_sha256')
+        if expected and expected != fp['sha256']:
+            return {"ok": False, "error": ("total_sha256 mismatch for transfer %s: expected %s, "
+                    "assembled code hashes to %s — refusing. The parts do not belong together."
+                    % (tid, expected, fp['sha256'])), **view, **fp}, 400
+        try:
+            text = raw.decode('utf-8')   # strict: never replace/invent characters
+        except UnicodeDecodeError:
+            return {"ok": False, "error": "assembled bytes of transfer %s are not valid UTF-8 text" % tid,
+                    **view, **fp}, 400
+        total = st['total']
+        del _code_transfers[tid]
+    log.info("Code transfer %s assembled losslessly: %s (%d bytes, %d lines, %s)",
+             tid, fp['sha256'], fp['byte_length'], fp['line_count'], fp['line_ending'])
+    return {"ok": True, "transfer_id": tid, "code": text, "parts": total, **fp}, 200
+
+def parse_code_envelope(text):
+    """
+    Parse Telegram-style [[PART n/total | id=.. | bytes=.. | sha256=..]] blocks.
+    Returns (specs, errors). Payload text is preserved exactly, except the single
+    line-break separator that puts [[END_PART]] on its own line. A block with no
+    [[END_PART]] is reported as truncated and refused (#29).
+    """
+    if not isinstance(text, str):
+        return [], ["envelope payload must be text"]
+    specs, errors = [], []
+    pos, blockno = 0, 0
+    while True:
+        m = _PART_HEADER_RE.search(text, pos)
+        if not m:
+            break
+        blockno += 1
+        endm = text.find('[[END_PART]]', m.end())
+        if endm == -1:
+            errors.append("part block %d (part %s/%s) has no [[END_PART]] marker — "
+                          "truncated chunk refused" % (blockno, m.group(1), m.group(2)))
+            break
+        start = m.end()
+        if text[start:start + 2] == '\r\n':
+            start += 2
+        elif text[start:start + 1] in ('\n', '\r'):
+            start += 1
+        region = text[start:endm]
+        if region.endswith('\r\n'):
+            region = region[:-2]
+        elif region.endswith('\n') or region.endswith('\r'):
+            region = region[:-1]
+        fields = {}
+        for piece in m.group(3).split('|'):
+            piece = piece.strip()
+            if not piece:
+                continue
+            if '=' not in piece:
+                errors.append("part block %d: malformed header field %r" % (blockno, piece))
+                continue
+            k, v = piece.split('=', 1)
+            fields[k.strip().lower()] = v.strip()
+        specs.append({"index": m.group(1), "total": m.group(2),
+                      "transfer_id": fields.get('id') or fields.get('transfer_id'),
+                      "byte_length": fields.get('bytes') or fields.get('byte_length'),
+                      "sha256": fields.get('sha256'), "encoding": fields.get('encoding'),
+                      "total_sha256": fields.get('total_sha256') or fields.get('overall_sha256'),
+                      "data": region})
+        pos = endm + len('[[END_PART]]')
+    return specs, errors
+
+def _write_exact(path, raw):
+    # Write bytes exactly as given — no newline translation, no encoding surprises (#29).
+    with open(path, 'wb') as f:
+        f.write(bytes(raw))
+
+
 INPUT_HELP = ("This PC cannot be controlled yet: the input driver (pynput) is not available. "
               "On the PC, install it with  pip install pynput  and restart Phone Remote.")
 
@@ -1226,14 +1497,19 @@ def apply_new_source(code):
     Install new PhoneRemote.py source: syntax check, timestamped backup, then swap in place.
     Returns (ok, msg). On success the caller must restart.
     """
+    if isinstance(code, (bytes, bytearray)):
+        try:
+            code = bytes(code).decode('utf-8')
+        except UnicodeDecodeError:
+            return False, "Update is not valid UTF-8 text — refusing lossy conversion"
     ok, msg = validate_new_code(code)
     if not ok:
         return False, msg
     cur_py = os.path.join(APP_DIR, "PhoneRemote.py")
     new_py = os.path.join(APP_DIR, "PhoneRemote_new.py")
     try:
-        with open(new_py, 'w', encoding='utf-8') as f:
-            f.write(code)
+        fp = code_fingerprint(code)   # exact bytes that will land on disk (#29)
+        _write_exact(new_py, code.encode('utf-8'))   # binary: no newline translation
         try:
             py_compile.compile(new_py, doraise=True)  # never install code that does not compile
         except Exception as e:
@@ -1244,7 +1520,9 @@ def apply_new_source(code):
             shutil.copy2(cur_py, backup)
             log.info("Backed up current PhoneRemote.py to %s", backup)
         os.replace(new_py, cur_py)
-        log.info("Installed new PhoneRemote.py (v%s)", parse_version(code) or '?')
+        log.info("Installed new PhoneRemote.py (v%s, %d bytes, %d lines, %s, sha256 %s)",
+                 parse_version(code) or '?', fp['byte_length'], fp['line_count'],
+                 fp['line_ending'], fp['sha256'])
         return True, "Update applied! Restarting..."
     except Exception as e:
         log.exception("apply_new_source failed")
@@ -2016,6 +2294,20 @@ body.mode-tablet .splitRight{flex:1 1 42%;min-width:260px}
 <div class="setRow" style="margin-top:10px"><div><div class="setLabel">Show taps &amp; keys on the PC</div><div class="setDesc">Prints each one in the PC window so you can see it arriving</div></div>
 <label class="toggle"><input type="checkbox" id="logInputChk" onchange="setLogInput(this.checked)" aria-label="Log taps and keys on the PC"><span class="slider"></span></label></div>
 </div>
+<div class="sec"><h3>📋 Code transfers (lossless)</h3>
+<p style="font-size:11px;color:#888;margin:0 0 4px">Paste code — or [[PART ...]] chunks split by Telegram/phone — and it is kept <b>exactly</b>: indentation, tabs, trailing spaces, blank lines, CRLF/LF and symbols. Every part is sha256-checked, and an incomplete transfer is refused instead of being saved half-way.</p>
+<input id="codeTid" placeholder="transfer_id (from the PART header)" aria-label="Code transfer id" style="width:100%;margin:6px 0;font-size:13px;padding:8px;border-radius:10px;border:1px solid #333;background:#1a1a1a;color:#fff;outline:none">
+<textarea id="codePaste" rows="7" spellcheck="false" wrap="off" style="height:130px;font-size:12px;font-family:monospace" placeholder="Paste code here, or [[PART 1/3 | id=mycode | bytes=123 | sha256=...]] ... [[END_PART]]" aria-label="Paste code or code chunks"></textarea>
+<div class="modeBtns" style="margin-top:8px">
+<button class="b gr" onclick="codeFingerprint()">🔍 Fingerprint</button>
+<button class="b gr" onclick="codeAddChunks()">🧩 Add chunk(s)</button>
+<button class="b gr" onclick="codeAssemble()">✅ Assemble</button>
+<button class="b gr" onclick="codeCopyResult()">📄 Copy result</button>
+</div>
+<div id="codePrint" style="font-size:11px;color:#7fb2d9;margin-top:6px;font-family:monospace;word-break:break-all"></div>
+<div id="codeStatus" style="font-size:11px;color:#aaa;margin-top:4px"></div>
+<textarea id="codeResult" rows="7" readonly spellcheck="false" wrap="off" style="height:130px;font-size:12px;font-family:monospace;margin-top:6px" placeholder="Assembled code appears here, byte-for-byte" aria-label="Assembled code"></textarea>
+</div>
 <div class="sec"><h3>🖱️ The mouse ball</h3>
 <div class="setRow"><div><div class="setLabel">Show the mouse ball</div><div class="setDesc">One mouse for this tablet and the PC at the same time</div></div>
 <label class="toggle"><input type="checkbox" id="ballEnable" onchange="setBall(this.checked)" aria-label="Show the mouse ball"><span class="slider"></span></label></div>
@@ -2466,6 +2758,44 @@ function loadQuality(){
         paintQuality();
     }).catch(()=>{});
 }
+// --- lossless code transfer (#29): exact bytes in, sha256-checked assembly out
+function codeMsg(t){const e=document.getElementById('codeStatus');if(e)e.innerText=t}
+function codePrint(d){const e=document.getElementById('codePrint');if(e)e.innerText='sha256 '+(d.sha256||'?')+' · '+(d.byte_length!==undefined?d.byte_length:'?')+' bytes · '+(d.line_count!==undefined?d.line_count:'?')+' lines · '+(d.line_ending||'')}
+function codeFingerprint(){
+    const t=document.getElementById('codePaste').value;
+    P('/api/code/fingerprint',{text:t}).then(r=>r.json()).then(d=>{
+        if(d.ok){codePrint(d);codeMsg('✅ Fingerprint of the paste above. Same sha256 from the sender = identical bytes.')}
+        else codeMsg('⚠ '+(d.error||'fingerprint failed'));
+    }).catch(()=>codeMsg('⚠ fingerprint failed'));
+}
+function codeAddChunks(){
+    const t=document.getElementById('codePaste').value;
+    P('/api/code/chunk',{text:t}).then(r=>r.json()).then(d=>{
+        if(d.ok){
+            const vs=d.transfers||[d];
+            codeMsg('✅ Stored: '+vs.map(v=>v.transfer_id+' — received ['+v.received.join(', ')+']'+((v.missing&&v.missing.length)?', missing ['+v.missing.join(', ')+']':' — COMPLETE, press Assemble')).join(' · '));
+            const idf=document.getElementById('codeTid');if(idf&&vs[0])idf.value=vs[0].transfer_id;
+        }else codeMsg('⚠ '+(d.error||'add failed'));
+    }).catch(()=>codeMsg('⚠ add failed'));
+}
+function codeAssemble(){
+    const idEl=document.getElementById('codeTid');
+    const id=(idEl.value||'').trim();
+    if(!id){codeMsg('Type the transfer_id first (from the [[PART]] header)');return}
+    P('/api/code/assemble',{transfer_id:id}).then(r=>r.json()).then(d=>{
+        if(d.ok){
+            document.getElementById('codeResult').value=d.code;
+            codePrint(d);
+            codeMsg('✅ Assembled byte-for-byte. The sha256 above must match the sender\'s.');
+        }else codeMsg('⚠ '+(d.error||'assemble failed'));
+    }).catch(()=>codeMsg('⚠ assemble failed'));
+}
+function codeCopyResult(){
+    const e=document.getElementById('codeResult');const v=e.value;if(!v)return;
+    const done=()=>codeMsg('✅ Copied exact assembled code');
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(v).then(done,()=>codeMsg('⚠ Browser blocked copy — long-press the result to copy'))}
+    else{e.select();try{document.execCommand('copy')}catch(err){}done()}
+}
 // --- sharing the mouse between the PC and the tablet (#26)
 let msState={enabled:false,edge:'right',can_share:false};
 function loadMouseShare(){
@@ -2787,10 +3117,10 @@ setTimeout(checkPageVersion,1500);
 // --- the next frame is requested only after the previous one has arrived (#28).
 // A fixed timer let slow Wi-Fi pile requests on top of each other, so frames arrived
 // out of order and the picture flickered. This can never overlap.
-let scrBusy=false, scrTimer=null, scrGen=0;
+let scrBusy=false, scrTimer=null, scrGen=0, scrSeq=0;
 function frameGap(){return viewKind==='tablet'?120:350}
 function restartScreenLoop(){
-    scrGen++;                                      // ignore any frame still in flight (#28)
+    scrGen++;scrSeq++;                            // drop any frame still in flight (#28, #30)
     clearInterval(scrT);scrT=null;
     clearTimeout(scrTimer);scrTimer=null;
     scrBusy=false;
@@ -2804,16 +3134,26 @@ function rScr(){
     if(!ok)return;
     if(scrBusy)return;                              // never two frames in flight (#28)
     scrBusy=true;
-    const gen=scrGen;
+    const gen=scrGen, seq=++scrSeq;                 // this frame's identity (#30)
     let settled=false;
     const done=()=>{if(settled||gen!==scrGen)return;settled=true;scrBusy=false;
         clearTimeout(scrTimer);scrTimer=setTimeout(rScr,frameGap())};
     clearTimeout(scrTimer);
-    scrTimer=setTimeout(done,4000);                // safety net if a frame never arrives
+    scrTimer=setTimeout(done,4000);                // safety net if a frame/onload never arrives
     fetch(screenUrl(),{headers:{'X-Auth-Token':authToken},cache:'no-store'}).then(r=>r.json()).then(d=>{
-        if(gen!==scrGen)return;                    // stale frame after a restart: drop it (#28)
-        if(d.img){
-            const src='data:image/jpeg;base64,'+d.img;
+        if(gen!==scrGen||seq!==scrSeq)return;      // stale frame (monitor/res changed): drop it (#30)
+        if(!d.img){
+            document.getElementById('sImg').style.display='none';
+            document.getElementById('noS').style.display='block';
+            done();return;
+        }
+        // Render ONLY after the new frame has actually loaded (#30): decode into a
+        // scratch Image first, swap it in on onload, and only then request the next
+        // frame. A slow decode can therefore never stack overlapping frames/flicker.
+        const pre=new Image();
+        pre.onload=()=>{
+            if(settled||gen!==scrGen||seq!==scrSeq)return;   // superseded while decoding: drop
+            const src=pre.src;
             document.getElementById('sImg').src=src;
             document.getElementById('sImg').style.display='block';
             document.getElementById('noS').style.display='none';
@@ -2822,8 +3162,10 @@ function rScr(){
             if(d.cursor)drawPcCursor(d.cursor);
             fc++;const now=Date.now();
             if(now-ft>3000){document.getElementById('mFps').innerText=(fc/((now-ft)/1000)).toFixed(1)+' fps';fc=0;ft=now}
-        }else{document.getElementById('sImg').style.display='none';document.getElementById('noS').style.display='block'}
-        done();
+            done();                                        // next frame starts only now (#30)
+        };
+        pre.onerror=()=>{done()};                          // undecodable frame: skip, keep looping
+        pre.src='data:image/jpeg;base64,'+d.img;
     }).catch(()=>{done()});
 }
 
@@ -3502,6 +3844,105 @@ def api_files_send():
     if not item:
         return jsonify(ok=False, error="Could not queue that file"), 400
     return jsonify(ok=True, item=item)
+
+# ===== lossless code transfer routes (#29): exact bytes, sha256-verified, refuse partials =====
+@app.route("/api/code/fingerprint", methods=["POST"])
+@require_auth
+def api_code_fingerprint():
+    """Fingerprint pasted code exactly as received: sha256/byte_length/line_count/line_ending."""
+    d = get_json_safe()
+    try:
+        if 'data_b64' in d:
+            raw, err = _chunk_bytes(d.get('data_b64'), 'b64')
+        elif isinstance(d.get('text'), str) or isinstance(d.get('code'), str):
+            raw, err = _chunk_bytes(d.get('text') if isinstance(d.get('text'), str) else d.get('code'), 'raw')
+        else:
+            return jsonify(ok=False, error="Send {\"text\": ...} or {\"data_b64\": ...}"), 400
+    except Exception:
+        log.exception("api_code_fingerprint failed")
+        return jsonify(ok=False, error="Malformed fingerprint payload"), 400
+    if err:
+        return jsonify(ok=False, error=err), 400
+    if len(raw) > MAX_CODE_BYTES:
+        return jsonify(ok=False, error="Code too large (%d bytes, max %d)" % (len(raw), MAX_CODE_BYTES)), 413
+    return jsonify(ok=True, **code_fingerprint(raw))
+
+@app.route("/api/code/chunk", methods=["POST"])
+@require_auth
+def api_code_chunk():
+    """
+    Accept one chunk (JSON), a list {chunks:[...]}, or pasted Telegram-style
+    [[PART ...]]...[[END_PART]] envelope text {text:...}. Every chunk is
+    sha256/byte-length verified before storage; conflicts are refused (#29).
+    """
+    d = get_json_safe()
+    try:
+        envelope = d.get('text') if isinstance(d.get('text'), str) else d.get('envelope')
+        if isinstance(envelope, str):
+            specs, errs = parse_code_envelope(envelope)
+            if errs:
+                return jsonify(ok=False, error="; ".join(errs)), 400
+            if not specs:
+                return jsonify(ok=False, error="No [[PART ...]] blocks found in the paste — "
+                             "check the header and the [[END_PART]] marker"), 400
+            from_envelope = True
+        elif isinstance(d.get('chunks'), list) and d.get('chunks'):
+            specs = d['chunks']
+            from_envelope = False
+        else:
+            specs = [d]
+            from_envelope = False
+        chunks = []
+        for spec in specs:
+            if not isinstance(spec, dict):
+                return jsonify(ok=False, error="Each chunk must be a JSON object"), 400
+            c, err, status = _normalize_code_chunk(spec)
+            if err:
+                return jsonify(ok=False, error=err), status
+            chunks.append(c)
+        views, err, status = _store_code_chunks(chunks)
+        if err:
+            return jsonify(ok=False, error=err), status
+    except Exception:
+        log.exception("api_code_chunk failed")
+        return jsonify(ok=False, error="Malformed code-chunk payload"), 400
+    log_input("code-chunk", chunks[0]['transfer_id'] + " part " + str(chunks[0]['index']))
+    if len(chunks) == 1 and not from_envelope:
+        v = views[0]
+        return jsonify(ok=True, **v, index=chunks[0]['index'],
+                       chunk_sha256=chunks[0]['sha256'], chunk_byte_length=chunks[0]['byte_length'])
+    return jsonify(ok=True, transfers=views,
+                   chunks=[{"transfer_id": c['transfer_id'], "index": c['index'], "total": c['total']} for c in chunks])
+
+@app.route("/api/code/status", methods=["POST"])
+@require_auth
+def api_code_status():
+    """Which parts of a transfer are here, and exactly which are missing (#29)."""
+    d = get_json_safe()
+    tid = str(d.get('transfer_id') or d.get('id') or '').strip()
+    with _code_transfers_lock:
+        view = _transfer_view(tid) if _TRANSFER_ID_RE.match(tid) else None
+    if not view:
+        return jsonify(ok=False, transfer_id=tid, error="Unknown transfer_id %r" % tid), 404
+    return jsonify(ok=True, **view)
+
+@app.route("/api/code/assemble", methods=["POST"])
+@require_auth
+def api_code_assemble():
+    """
+    Assemble a complete transfer byte-for-byte and return it with its fingerprint.
+    Incomplete or checksum-mismatched transfers are refused (parts are kept) (#29).
+    """
+    d = get_json_safe()
+    try:
+        payload, status = _assemble_code_transfer(d.get('transfer_id') or d.get('id'),
+                                                  d.get('total_sha256') or d.get('overall_sha256'))
+    except Exception:
+        log.exception("api_code_assemble failed")
+        return jsonify(ok=False, error="Malformed assemble payload"), 400
+    if payload.get('ok'):
+        log_input("code-assembled", str(payload.get('transfer_id')))
+    return jsonify(payload), status
 
 @app.route("/api/type", methods=["POST"])
 @require_auth
