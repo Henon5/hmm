@@ -159,6 +159,19 @@ You do **not** need to buy a monitor. To drag a browser window off the PC screen
 
 Now drag any window (a browser, a folder, a document) off the PC screen onto the tablet, and work on it with the tablet's keyboard — because the mouse can travel across the whole desktop and the keyboard types wherever the focus is. Nothing here needs the internet.
 
+## PhoneRemote9 — experimental stdlib second-screen app (`PhoneRemote9.py`)
+
+Alongside the main app sits `PhoneRemote9.py`: a dependency-light rewrite (Python standard-library HTTP server) built around one idea — the tablet is a **real second display**, with smooth MJPEG video (`/stream`, one capture thread per display+quality serving every watching device), optional PC audio over the LAN (WASAPI loopback → Web Audio), and a shared-mouse edge jump between displays.
+
+Run it next to the main app (pick a free port):
+
+```
+pip install mss pillow pynput pyaudio   # all optional; screen/input/sound degrade gracefully without them
+python PhoneRemote9.py --port 5001
+```
+
+Honest differences from the main app: no tray icon, updater, clipboard sync or file upload (yet) — it's a focused second-screen remote. Security defaults differ too: only **loopback** auto-connects without the PIN; LAN auto-login stays off unless you start it with `--allow-local`. Settings (PIN, trusted devices, PIN lockout) persist in `%LOCALAPPDATA%\PhoneRemote9\` on Windows or `~/.config/PhoneRemote9/` elsewhere. It is **not** built by `BuildEXE.bat` — the EXE still comes from `PhoneRemote.py`.
+
 ## Several devices at the same time
 
 **Yes — as many devices as you like can be connected at once**, and they all work together. Your tablet can be typing on the PC while a phone shows the screen, or two people can control the PC from two different rooms.
@@ -326,4 +339,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-212 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+235 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. `PhoneRemote9.py` has its own 23 tests (pure logic, shared-mouse teleporter, capture-thread lifecycle, audio fan-out and the HTTP layer with faked hardware). They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

@@ -8,6 +8,10 @@
 - **File jail resolves symlinks fully:** `safe_path` now checks the fully-resolved path, so a symlinked folder inside home (`link/secret.txt` → outside) can no longer escape the jail for browsing or downloads. Symlinks that resolve back inside home still work.
 - **Quote-safe UI escaping:** the page's `esc()` now also escapes `"` and `'`, and values placed inside inline `onclick` JavaScript strings (file/device names, shared text and links) go through a new `escJs()` — a filename like `O'Brien.pdf` no longer breaks its button or injects markup. Shared links are also scheme-checked (`http(s)://`) before becoming clickable.
 
+### Added: `PhoneRemote9.py` — experimental stdlib second-screen app
+- New standalone app (standard-library HTTP server, no Flask) implementing the reviewed v9 second-screen design with the review findings fixed: one capture thread per (display, quality) with per-thread `mss` handles, validated/bounded thread keys and idle shutdown; MJPEG `/stream` and single-frame `/api/screen` read the latest shared frame; WASAPI loopback audio fanned out to all listeners from one reader; shared-mouse edge jump whose off switch really disables it (and which works in both directions across the chosen boundary); loopback-only auto-login by default (`--allow-local` opts into LAN auto-login); Host-header validation; strict request validation returning `400`s; PIN lockout and trusted devices persisted across restarts; and a home-jailed file browser with **no** "open file on PC" execution endpoint.
+- 23 new tests in `tests/test_phone_remote9.py` using faked capture/input/audio — no display or sound hardware needed. The main app, its EXE build and its test suite are unchanged.
+
 ## 6.17 — 2026-12-25
 
 ### Tablet becomes the extra screen by default; binary frames (#37)
