@@ -1261,11 +1261,13 @@ def safe_path(rel):
     root = home_root()
     if target != root and not target.startswith(root + os.sep):
         return None
+    # Resolve EVERY component, not just the final one: a symlinked folder inside
+    # home must not smuggle a nested path (link/secret.txt) outside it.
     try:
-        if os.path.islink(target):          # never follow a symlink out of the home folder
-            real = os.path.realpath(target)
-            if real != root and not real.startswith(root + os.sep):
-                return None
+        real_root = os.path.realpath(root)
+        real = os.path.realpath(target)
+        if real != real_root and not real.startswith(real_root + os.sep):
+            return None
     except Exception:
         return None
     return target
@@ -2761,7 +2763,8 @@ document.getElementById('t').addEventListener('input',()=>{
     },150);
 });
 
-function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function esc(s){const d=document.createElement('div');d.textContent=(s==null?'':String(s));return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
+function escJs(s){return esc(String(s==null?'':s).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\r/g,'\\r').replace(/\n/g,'\\n'))}
 function loadHist(){
     G('/api/history').then(r=>r.json()).then(d=>{
         const c=document.getElementById('histContent');
@@ -2791,7 +2794,7 @@ function loadSettings(){
             <div class="setRow"><div><div class="setLabel">${esc(s.label)}</div><div class="setDesc">${esc(s.desc)}</div></div>
             <label class="toggle"><input type="checkbox" ${d[s.key]?'checked':''} onchange="setSetting('${s.key}',this.checked)" aria-label="${esc(s.label)}"><span class="slider"></span></label></div>`).join('');
         const ips=(d.ips||[d.ip||'--']).map(esc).join('<br>');
-        document.getElementById('connInfo').innerHTML=`Status: <b style="color:#00ff88">${esc(d.connection||'--')}</b><br>PC IPs:<br>${ips}<br>Devices: ${esc(String(d.devices||0))}<br>PIN: ${esc(d.pin||'--')}<br>Version: ${esc(d.version||'--')}`;
+        document.getElementById('connInfo').innerHTML=`Status: <b style="color:#00ff88">${esc(d.connection||'--')}</b><br>PC IPs:<br>${ips}<br>Devices: ${esc(String(d.devices||0))}<br>Version: ${esc(d.version||'--')}`;
         document.getElementById('resInfo').innerText='Current: '+(d.resolution||'480p');
         if(d.qr){document.getElementById('qrBox').innerHTML=`<img src="${d.qr}" alt="QR code" style="width:180px;height:180px;border-radius:8px">`}
         if(d.update_repo!==undefined)document.getElementById('repoIn').value=d.update_repo;
@@ -2817,8 +2820,8 @@ function renderDevices(list,currentId,here){
     const c=document.getElementById('devList');
     if(!list.length){c.innerHTML='<p style="font-size:12px;color:#555">No trusted devices yet. Tick “Remember this device” when you enter the PIN.</p>';return}
     c.innerHTML=list.map(d=>`<div class="devRow"><div class="devName">${esc(d.name||'Device')}${d.id===currentId?' <span style="color:#00ff88">(this device)</span>':''}<div class="devMeta">Last seen: ${esc(fmtDate(d.last_seen))}</div></div>
-    <button class="b gr" onclick="renameDevice('${esc(d.id)}')" aria-label="Rename device">✎</button>
-    <button class="b pk" onclick="revokeDevice('${esc(d.id)}')" aria-label="Remove device">✕</button></div>`).join('');
+    <button class="b gr" onclick="renameDevice('${escJs(d.id)}')" aria-label="Rename device">✎</button>
+    <button class="b pk" onclick="revokeDevice('${escJs(d.id)}')" aria-label="Remove device">✕</button></div>`).join('');
 }
 function loadDevices(){P('/api/trust',{action:'list'}).then(r=>r.json()).then(d=>renderDevices(d.devices||[],d.current_id,!!d.current_id)).catch(()=>{})}
 function trustThis(){
@@ -3025,21 +3028,21 @@ function showShare(it){
     const box=document.getElementById('shareBanner'), txt=document.getElementById('shareTxt'), btns=document.getElementById('shareBtns');
     if(!box)return;
     if(it.type==='url'){
-        const u=it.value.startsWith('http')?it.value:'https://'+it.value;
+        const u=/^https?:\/\//i.test(it.value)?it.value:'https://'+it.value;
         txt.innerHTML='🔗 <b>From the PC:</b> '+esc(it.value);
         btns.innerHTML=`<a class="b g" style="flex:2;text-decoration:none;line-height:34px" href="${esc(u)}" target="_blank" rel="noopener">Open on this device</a>
-        <button class="b gr" onclick="copyText('${esc(it.value)}')">Copy</button>
-        <button class="b gr" onclick="dismissShare('${esc(it.id)}')">✕</button>`;
+        <button class="b gr" onclick="copyText('${escJs(it.value)}')">Copy</button>
+        <button class="b gr" onclick="dismissShare('${escJs(it.id)}')">✕</button>`;
         if(window._autoOpen){try{window.open(u,'_blank','noopener')}catch(e){}}
     }else if(it.type==='file'){
         const link='/api/files/download?path='+encodeURIComponent(it.value);
         txt.innerHTML='📁 <b>File from the PC:</b> '+esc(it.name||it.value)+(it.size?' ('+esc(hsz(it.size))+')':'');
         btns.innerHTML=`<a class="b g" style="flex:2;text-decoration:none;line-height:34px" href="${link}" download>Download</a>
-        <button class="b gr" onclick="dismissShare('${esc(it.id)}')">✕</button>`;
+        <button class="b gr" onclick="dismissShare('${escJs(it.id)}')">✕</button>`;
     }else{
         txt.innerHTML='📋 <b>From the PC:</b> '+esc(it.value.slice(0,400));
-        btns.innerHTML=`<button class="b g" style="flex:2" onclick="copyText(${JSON.stringify(it.value)})">Copy</button>
-        <button class="b gr" onclick="dismissShare('${esc(it.id)}')">✕</button>`;
+        btns.innerHTML=`<button class="b g" style="flex:2" onclick="copyText(${esc(JSON.stringify(it.value))})">Copy</button>
+        <button class="b gr" onclick="dismissShare('${escJs(it.id)}')">✕</button>`;
     }
     box.style.display='block';
     if(it.type!=='file'){try{navigator.clipboard&&navigator.clipboard.writeText(it.value)}catch(e){}}
@@ -3091,16 +3094,16 @@ function browseFiles(path){
     G('/api/files?path='+encodeURIComponent(path||'')).then(r=>r.json()).then(d=>{
         if(!d.ok){c.innerHTML='<p style="font-size:12px;color:#ff3b30">'+esc(d.error||'Not allowed')+'</p>';return}
         let h='<div class="updBtns">';
-        if(d.path)h+=`<button class="b gr" onclick="browseFiles('${esc(d.parent)}')">⬆️ Up</button>`;
+        if(d.path)h+=`<button class="b gr" onclick="browseFiles('${escJs(d.parent)}')">⬆️ Up</button>`;
         h+=`<button class="b gr" onclick="browseFiles('')">🏠 Home</button></div>`;
         h+='<p style="font-size:11px;color:#666;word-break:break-all">\uD83D\uDCC1 /'+esc(d.path)+'</p>';
         if(!d.items.length)h+='<p style="font-size:12px;color:#555">Empty folder</p>';
         h+=d.items.map(f=>{
             const full=(d.path?d.path+'/':'')+f.name;
-            if(f.dir)return `<div class="devRow"><div class="devName">📁 ${esc(f.name)}</div><button class="b bl" onclick="browseFiles('${esc(full)}')">Open</button></div>`;
+            if(f.dir)return `<div class="devRow"><div class="devName">📁 ${esc(f.name)}</div><button class="b bl" onclick="browseFiles('${escJs(full)}')">Open</button></div>`;
             return `<div class="devRow"><div class="devName">📄 ${esc(f.name)}<div class="devMeta">${esc(hsz(f.size))}</div></div>
             <a class="b g" style="text-decoration:none;line-height:34px" href="/api/files/download?path=${encodeURIComponent(full)}" download>Save</a>
-            <button class="b bl" onclick="offerFile('${esc(full)}','${esc(f.name)}')">Send</button></div>`;
+            <button class="b bl" onclick="offerFile('${escJs(full)}','${escJs(f.name)}')">Send</button></div>`;
         }).join('');
         c.innerHTML=h;
     }).catch(()=>{c.innerHTML='<p style="font-size:12px;color:#ff3b30">Could not read the PC</p>'});
@@ -3872,7 +3875,9 @@ def api_settings():
             qr_data_url = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
         except Exception:
             log.exception("QR generation failed")
-    safe = {k: v for k, v in settings.items() if k != "trusted_devices"}  # never expose hashes (#21)
+    # Never expose device-key hashes (#21) or the PIN itself: an authenticated
+    # device must not be able to read the credential other devices log in with.
+    safe = {k: v for k, v in settings.items() if k not in ("trusted_devices", "pin")}
     me = trusted_device_from_key(request_device_key())
     return jsonify(**safe, connection=connection_status, ip=SERVER_IP,
                    ips=SERVER_IPS, devices=n, version=VERSION, qr=qr_data_url,
@@ -3885,6 +3890,8 @@ def api_settings():
 def api_setting():
     d = get_json_safe()
     k, v = d.get("key", ""), d.get("value")
+    if not isinstance(k, str):
+        return jsonify(ok=False, error="Invalid setting key"), 400
     # Never allow changing the PIN via settings (#5).
     if k == "pin":
         return jsonify(ok=False, error="PIN cannot be changed via settings"), 403
@@ -3910,7 +3917,7 @@ def api_setting():
         return jsonify(ok=True, key=k, value=settings[k])
     if k in settings and v is not None:
         # Validate resolution / monitor / update repo.
-        if k == "resolution" and v not in RES_MAP:
+        if k == "resolution" and (not isinstance(v, str) or v not in RES_MAP):
             return jsonify(ok=False, error="Invalid resolution"), 400
         if k == "monitor":
             try:
@@ -4157,6 +4164,8 @@ def api_type():
     """
     d = get_json_safe()
     t = d.get("text", "")
+    if not isinstance(t, str):
+        return jsonify(ok=False, error="Field 'text' must be a string"), 400
     if t:
         log_input("type", f"{len(t)} chars")
         if d.get("raw"):
@@ -4175,19 +4184,22 @@ def api_type():
 @require_auth
 def api_key():
     k = get_json_safe().get("key", "")
-    if k in SK:
-        log_input("key", k)
-        try:
-            kb.press(SK[k]); kb.release(SK[k])
-        except Exception:
-            log.exception("api_key failed")
-        save_history(k, "key")
+    if not isinstance(k, str) or k not in SK:
+        return jsonify(ok=False, error="Unknown key"), 400
+    log_input("key", k)
+    try:
+        kb.press(SK[k]); kb.release(SK[k])
+    except Exception:
+        log.exception("api_key failed")
+    save_history(k, "key")
     return jsonify(ok=True)
 
 @app.route("/api/combo", methods=["POST"])
 @require_auth
 def api_combo():
     c = get_json_safe().get("combo", "")
+    if not isinstance(c, str) or c not in CB:
+        return jsonify(ok=False, error="Unknown combo"), 400
     try:
         do_combo(c)
     except Exception:
@@ -4199,6 +4211,8 @@ def api_combo():
 @require_auth
 def api_launch():
     a = get_json_safe().get("app", "")
+    if not isinstance(a, str):
+        return jsonify(ok=False, error="Field 'app' must be a string"), 400
     if a:
         try:
             launch_app(a)
@@ -4215,19 +4229,23 @@ def api_launch():
 @require_auth
 def api_media():
     m = get_json_safe().get("action", "")
-    if m in MK:
-        try:
-            kb.press(MK[m]); kb.release(MK[m])
-        except Exception:
-            log.exception("api_media failed")
+    if not isinstance(m, str) or m not in MK:
+        return jsonify(ok=False, error="Unknown media action"), 400
+    try:
+        kb.press(MK[m]); kb.release(MK[m])
+    except Exception:
+        log.exception("api_media failed")
     return jsonify(ok=True)
 
 @app.route("/api/custom", methods=["POST"])
 @require_auth
 def api_custom():
     mm = {'ctrl': Key.ctrl, 'alt': Key.alt, 'win': Key.cmd, 'shift': Key.shift}
+    keys_in = get_json_safe().get("keys", [])
+    if not isinstance(keys_in, list) or any(not isinstance(k, str) for k in keys_in):
+        return jsonify(ok=False, error="Field 'keys' must be a list of strings"), 400
     rs = []
-    for k in get_json_safe().get("keys", []):
+    for k in keys_in:
         if k in mm:
             rs.append(mm[k])
         elif isinstance(k, str) and len(k) == 1:
