@@ -543,7 +543,7 @@ def test_cli_forget_device_runs(isolated_settings, capsys):
     assert pr.public_trusted_devices() == []
 
 def test_cli_no_command_returns_false():
-    assert pr.run_cli_command(pr.parse_args([])) is False
+    assert pr.run_cli_command(pr.parse_args([])) is None  # unhandled: main() starts the app
 
 def test_index_renders_version_and_trust_ui(client):
     body = client.get("/").data.decode("utf-8")
@@ -1058,7 +1058,7 @@ def test_cli_send_and_send_file(isolated_settings, tmp_path, monkeypatch, capsys
     assert pr.run_cli_command(pr.parse_args(["--send-file", "doc.txt"])) is True
     assert "Offered" in capsys.readouterr().out
     assert len(pr.pending_shares()) == 2
-    assert pr.run_cli_command(pr.parse_args(["--send-file", "../etc/passwd"])) is True
+    assert pr.run_cli_command(pr.parse_args(["--send-file", "../etc/passwd"])) is False  # CLI now exits 1 on failure
     assert "not found" in capsys.readouterr().out.lower()
 
 def test_page_has_share_and_file_ui(client):
@@ -1928,3 +1928,173 @@ def test_embedded_js_escapes_quotes(client):
     assert "onclick=\"browseFiles('${esc(" not in body
     assert "onclick=\"copyText('${esc(" not in body
     assert "onclick=\"renameDevice('${esc(" not in body
+
+
+# ================================================================ autonomous GitHub updater (6.18)
+def test_version_file_matches_code_version():
+    """VERSION file and the code constant must agree, or installs never see updates."""
+    vfile = io.open(os.path.join(os.path.dirname(pr.__file__), "VERSION"), encoding="utf-8").read().strip()
+    assert vfile == pr.VERSION
+
+
+class _FakeResp:
+    def __init__(self, data):
+        self._data = data
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            out, self._data = self._data, b""
+            return out
+        out = self._data[:n]
+        self._data = self._data[len(out):]
+        return out
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_check_for_update_prefers_rolling_latest_build(monkeypatch):
+    """Every merge republishes latest-build; the updater must prefer that EXE."""
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["update_repo"] = "owner/name"
+    pages = {
+        "/VERSION": b"99.0\n",
+        "/releases/tags/latest-build": json.dumps({"name": "Latest build (auto from main)", "body": "rolling",
+            "assets": [{"name": "PhoneRemote.exe", "browser_download_url": "https://x/rolling.exe", "size": 222}]}).encode(),
+        "/releases/latest": json.dumps({"name": "v1.0", "body": "stable",
+            "assets": [{"name": "PhoneRemote.exe", "browser_download_url": "https://x/stable.exe", "size": 111}]}).encode(),
+    }
+
+    def fake_http_get(url, limit=0, timeout=10):
+        for suffix, data in pages.items():
+            if url.endswith(suffix):
+                return data.decode()
+        raise Exception("unexpected url " + url)
+
+    monkeypatch.setattr(pr, "http_get", fake_http_get)
+    info = pr.check_for_update()
+    assert info["ok"] and info["newer"] is True and info["latest"] == "99.0"
+    assert info["exe_url"] == "https://x/rolling.exe" and info["exe_size"] == 222
+    assert info["rolling"] is True and info["frozen"] is False  # tests run from source
+
+
+def test_download_release_exe_verifies_size_and_magic(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    big = b"MZ" + b"x" * (1024 * 1024)
+    monkeypatch.setattr(pr, "check_for_update",
+                        lambda: {"exe_url": "https://x/PhoneRemote.exe", "exe_size": len(big)})
+    monkeypatch.setattr(pr, "_urlopen", lambda req, timeout=0: _FakeResp(big))
+    ok, msg, path = pr.download_release_exe(str(tmp_path))
+    assert ok is True and os.path.getsize(path) == len(big)
+    # Wrong size -> refused and cleaned up.
+    monkeypatch.setattr(pr, "check_for_update",
+                        lambda: {"exe_url": "https://x/PhoneRemote.exe", "exe_size": 12345})
+    ok, msg, path = pr.download_release_exe(str(tmp_path))
+    assert ok is False and "mismatch" in msg and not (tmp_path / "PhoneRemote_new.exe").exists()
+    # Not an EXE (bad MZ) -> refused.
+    monkeypatch.setattr(pr, "check_for_update",
+                        lambda: {"exe_url": "https://x/PhoneRemote.exe", "exe_size": len(big)})
+    monkeypatch.setattr(pr, "_urlopen", lambda req, timeout=0: _FakeResp(b"NO" + b"x" * (1024 * 1024)))
+    ok, msg, path = pr.download_release_exe(str(tmp_path))
+    assert ok is False and "MZ" in msg
+
+
+def test_install_downloaded_exe_from_source_copies_and_backs_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(pr.sys, "frozen", False, raising=False)
+    dest = tmp_path / "PhoneRemote.exe"
+    dest.write_bytes(b"OLD")
+    new = tmp_path / "PhoneRemote_new.exe"
+    new.write_bytes(b"NEWEXE")
+    ok, msg = pr.install_downloaded_exe(str(new))
+    assert ok is True and dest.read_bytes() == b"NEWEXE"
+    assert not new.exists()
+    backups = list(tmp_path.glob("PhoneRemote.exe.bak-*"))
+    assert backups and backups[0].read_bytes() == b"OLD"
+
+
+def test_swap_bat_only_removes_download_after_successful_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(pr.sys, "platform", "win32")
+    monkeypatch.setattr(pr.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(pr.sys, "executable", str(tmp_path / "PhoneRemote.exe"))
+    timers = []
+    class FakeTimer:
+        def __init__(self, delay, fn):
+            timers.append(delay)
+        def start(self):
+            pass
+    monkeypatch.setattr(pr.threading, "Timer", FakeTimer)
+    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: None)
+    assert pr.update_exe_in_place(str(tmp_path / "PhoneRemote_new.exe")) is True
+    bat = (tmp_path / "_swap_exe.bat").read_text(encoding="utf-8")
+    assert "if not errorlevel 1" in bat            # success branch guards the delete+relaunch
+    assert "Swap FAILED" in bat and "update.log" in bat
+    assert bat.count("PhoneRemote_new.exe") >= 2   # copy source + delete after success
+    assert timers and timers[0] >= 3               # app exits AFTER its HTTP reply had time to flush
+
+
+def test_cli_update_exit_codes(monkeypatch):
+    monkeypatch.setattr(pr, "check_for_update", lambda: {"ok": False, "error": "offline"})
+    assert pr.run_cli_command(pr.parse_args(["--check-update"])) is False
+    monkeypatch.setattr(pr, "check_for_update",
+                        lambda: {"ok": True, "current": pr.VERSION, "latest": pr.VERSION, "newer": False})
+    assert pr.run_cli_command(pr.parse_args(["--check-update"])) is True
+    monkeypatch.setattr(pr, "apply_update_from_github", lambda branch='main': (False, "Already up to date (v%s)." % pr.VERSION))
+    assert pr.run_cli_command(pr.parse_args(["--update"])) is True   # up-to-date is success for scripts
+    monkeypatch.setattr(pr, "apply_update_from_github", lambda branch='main': (False, "Download failed (x)."))
+    assert pr.run_cli_command(pr.parse_args(["--update"])) is False
+    monkeypatch.setattr(pr, "apply_update_from_github", lambda branch='main': (True, "Updated!"))
+    assert pr.run_cli_command(pr.parse_args(["--update"])) is True
+    monkeypatch.setattr(pr, "download_release_exe", lambda dest_dir=None: (True, "Downloaded.", "some/path.exe"))
+    monkeypatch.setattr(pr, "install_downloaded_exe", lambda path: (True, "Installed."))
+    assert pr.run_cli_command(pr.parse_args(["--update-exe"])) is True
+    monkeypatch.setattr(pr, "download_release_exe", lambda dest_dir=None: (False, "no release", None))
+    assert pr.run_cli_command(pr.parse_args(["--update-exe"])) is False
+
+
+def test_source_update_stages_new_getupdate_and_version(tmp_path, monkeypatch):
+    """The app updater refreshes GetUpdate.bat (staged as _new) + VERSION next to the app."""
+    monkeypatch.setattr(pr, "settings", dict(pr.DEFAULT_SETTINGS))
+    pr.settings["update_repo"] = "owner/name"
+    monkeypatch.setattr(pr, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(pr.sys, "frozen", False, raising=False)
+    new_src = '"""PhoneRemote"""\nVERSION = "99.0"\n' + "z = 3\n" * 40
+
+    def fake_http_get(url, **k):
+        if url.endswith("/GetUpdate.bat"):
+            return "@echo off\r\necho fresh updater\r\n"
+        if url.endswith("/VERSION"):
+            return "99.0\n"
+        if url.endswith("PhoneRemote.py"):
+            return new_src
+        raise Exception("unexpected " + url)
+
+    monkeypatch.setattr(pr, "http_get", fake_http_get)
+    ok, msg = pr.apply_update_from_github()
+    assert ok is True
+    staged = tmp_path / "GetUpdate_new.bat"
+    assert staged.exists()
+    data = staged.read_bytes()
+    assert b"\r\necho fresh updater\r\n" in data and b"\r\r\n" not in data  # CRLF normalized, not doubled
+    assert (tmp_path / "VERSION").read_text(encoding="utf-8").strip() == "99.0"
+
+
+def test_getupdate_bat_is_autonomous_and_targets_own_folder():
+    bat = io.open(os.path.join(os.path.dirname(pr.__file__), "GetUpdate.bat"), encoding="utf-8").read()
+    low = bat.lower()
+    assert "choice" not in low                    # no Y/N prompt: one click and it updates
+    assert "%errorlevel%" not in low              # dynamic `if errorlevel` checks only (blocks-safe)
+    assert "--update-exe" in bat                   # GitHub-built EXE path first...
+    assert '--distpath "%~dp0"' in bat            # ...fallback rebuild lands in THIS folder, not Desktop
+    assert "Desktop" not in bat
+    assert "latest-build" in bat                  # EXE-only folders download the rolling build
+
+
+def test_workflow_publishes_rolling_latest_build():
+    wf = io.open(os.path.join(os.path.dirname(pr.__file__), ".github/workflows/build-exe.yml"), encoding="utf-8").read()
+    assert "latest-build" in wf and "gh release upload" in wf and "gh release create" in wf
+    assert "refs/heads/main" in wf                # rolling build refreshes on every merge to main

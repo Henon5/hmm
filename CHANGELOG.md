@@ -12,6 +12,12 @@
 - New standalone app (standard-library HTTP server, no Flask) implementing the reviewed v9 second-screen design with the review findings fixed: one capture thread per (display, quality) with per-thread `mss` handles, validated/bounded thread keys and idle shutdown; MJPEG `/stream` and single-frame `/api/screen` read the latest shared frame; WASAPI loopback audio fanned out to all listeners from one reader; shared-mouse edge jump whose off switch really disables it (and which works in both directions across the chosen boundary); loopback-only auto-login by default (`--allow-local` opts into LAN auto-login); Host-header validation; strict request validation returning `400`s; PIN lockout and trusted devices persisted across restarts; and a home-jailed file browser with **no** "open file on PC" execution endpoint.
 - 23 new tests in `tests/test_phone_remote9.py` using faked capture/input/audio — no display or sound hardware needed. The main app, its EXE build and its test suite are unchanged.
 
+### Autonomous GitHub updates that actually update (6.18)
+- **Root cause fixed:** updates only ever happened when someone remembered to bump `VERSION` *and* push a `v*` tag — merges to `main` built artifacts but published no EXE and never looked newer than the installed app, so clicking Update always answered "already up to date". `VERSION` is bumped to **6.18** here, and CI now republishes a rolling **`latest-build`** EXE on every merge to `main`, which the in-app updater prefers over tagged releases.
+- **EXE installs now self-update in one click:** Settings → Update System → **Download EXE** downloads the newest build, verifies its size/MZ header, swaps it over the running EXE via a detached helper (logged to `update.log`, old EXE kept if the swap fails) and relaunches — no manual download/rename/replace.
+- **`GetUpdate.bat` is fully automatic now:** no Y/N prompt, no running the update twice; it updates the source first (which also stages the newest `GetUpdate.bat` as `GetUpdate_new.bat` for next time), then downloads and installs the newest EXE into its own folder and launches it, falling back to a local rebuild only if GitHub is unreachable. Progress is echoed on screen instead of vanishing into `build.log`.
+- **CLI exit codes are real:** `--check-update` / `--update` / new `--update-exe` exit non-zero on failure (they always exited 0 before, which silently broke `GetUpdate.bat`'s error handling).
+
 ## 6.17 — 2026-12-25
 
 ### Tablet becomes the extra screen by default; binary frames (#37)
