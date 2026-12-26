@@ -228,14 +228,15 @@ There are three ways to update, from easiest to most manual.
 - The panel shows your installed version and the latest version on GitHub automatically.
 - **🔎 Check for updates** — ask GitHub right now.
 - **⬇️ Update now** — downloads the new `PhoneRemote.py`, checks it compiles, backs up the old one, installs it and restarts the app. No CMD, no Notepad, no file copying.
-- **💾 Download EXE** — fetches the ready-built `PhoneRemote.exe` from the latest GitHub release (see [Getting the EXE](#getting-the-exe)).
+- **💾 Download EXE** — fetches the ready-built `PhoneRemote.exe` and **installs it over the running copy automatically** (the app closes, swaps the EXE, and relaunches itself — no manual replacing). EXE builds now come from the rolling **latest-build** release that CI republishes on *every* merge to `main`, so an EXE install can always pull the newest build from GitHub without waiting for a tagged release. Source installs update with **⬇️ Update now** as before.
 
 **2. From the PC, one command.**
 
 ```bat
 python PhoneRemote.py --check-update     :: is there something newer?
-python PhoneRemote.py --update           :: download + install it
-GetUpdate.bat                            :: same thing, and rebuilds the EXE too
+python PhoneRemote.py --update           :: download + install the newest source from GitHub
+python PhoneRemote.py --update-exe       :: download + install the newest built EXE from GitHub
+GetUpdate.bat                            :: fully automatic: source update, then EXE download + install, then launch
 ```
 
 **3. Manual (offline).** Paste new code in Settings → Update System → *Advanced: paste code manually* → Apply, or drop a `PhoneRemote_new.py` next to the app and run `GetUpdate.bat`.
@@ -247,7 +248,7 @@ Every update is safety-first: the download is size-capped, must contain a `VERSI
 You don't have to build anything yourself.
 
 - **Download it:** grab `PhoneRemote.exe` from the [latest release](https://github.com/Henon5/hmm/releases/latest), double-click, done. The same file is offered by the app's **💾 Download EXE** button.
-- **How it gets there:** `.github/workflows/build-exe.yml` builds `PhoneRemote.exe` on GitHub's own Windows runners on every push to `main`. Push a tag to publish it as a release:
+- **How it gets there:** `.github/workflows/build-exe.yml` builds `PhoneRemote.exe` on GitHub's own Windows runners on every push to `main` and refreshes the rolling **`latest-build`** prerelease with it — that's the file the in-app updater and `GetUpdate.bat` pull, so EXE installs stay current on every merge. Push a tag to also publish it as a stable release:
 
   ```bat
   git tag v6.2 && git push origin v6.2
@@ -339,4 +340,4 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-235 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. `PhoneRemote9.py` has its own 23 tests (pure logic, shared-mouse teleporter, capture-thread lifecycle, audio fan-out and the HTTP layer with faked hardware). They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.
+244 tests cover LAN/IP detection, device-type detection (iPad, iPadOS desktop mode, Android phone/tablet), view modes, several devices connected at once, per-device screen quality, Android keyboard/focus handling, lost pointer capture, no-store page headers, non-overlapping screen frames, picture-quality settings, lossless code transfer (exact CRLF/LF/unicode round-trips, sha256/byte-length refusal, out-of-order/missing/conflicting chunks, Telegram envelopes, base64 chunks, byte-exact source writes) and input logging, click mapping, auth tokens, PIN rate-limiting, trusted devices, the updater guards, and the API routes. `PhoneRemote9.py` has its own 23 tests (pure logic, shared-mouse teleporter, capture-thread lifecycle, audio fan-out and the HTTP layer with faked hardware). They run on any OS — `pynput`/`mss` are optional imports, so the suite works headless and in CI.

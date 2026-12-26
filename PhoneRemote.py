@@ -48,7 +48,7 @@ import py_compile
 import traceback
 from collections import defaultdict
 
-VERSION = "6.17"
+VERSION = "6.18"
 GITHUB_REPO = "Henon5/hmm"  # source for in-app updates + release EXE downloads
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 # Paths can be overridden via env (used by the test suite so it never touches real settings).
@@ -1562,12 +1562,17 @@ def raw_main_version_url(slug, branch='main'):
 def release_api_url(slug):
     return f"https://api.github.com/repos/{slug}/releases/latest"
 
+def rolling_release_url(slug):
+    """The rolling prerelease CI republishes on every merge to main (tag: latest-build)."""
+    return f"https://api.github.com/repos/{slug}/releases/tags/latest-build"
+
 def check_for_update(branch='main'):
     """Compare the installed version with the repo's latest VERSION. Never raises."""
     slug = repo_slug()
     info = {"ok": False, "current": VERSION, "repo": slug, "newer": False, "latest": None,
             "release_url": f"https://github.com/{slug}/releases/latest" if slug else None,
-            "exe_url": None, "exe_size": None}
+            "exe_url": None, "exe_size": None, "rolling": False,
+            "frozen": bool(getattr(sys, 'frozen', False))}
     if not slug:
         info["error"] = "No update repository configured."
         return info
@@ -1579,18 +1584,36 @@ def check_for_update(branch='main'):
         return info
     info.update(ok=True, latest=latest, branch=branch, newer=is_newer_version(latest))
     # Release assets (the built PhoneRemote.exe) — optional, best effort.
-    try:
-        rel = json.loads(http_get(release_api_url(slug), limit=1024 * 1024))
-        info["release_name"] = rel.get("name") or rel.get("tag_name")
-        info["release_notes"] = (rel.get("body") or "")[:1500]
-        for asset in rel.get("assets") or []:
+    # Prefer the ROLLING `latest-build` release: CI republishes it on every merge
+    # to main, so an EXE install can always pull the newest build from GitHub
+    # without anyone having to push a version tag. Tagged releases are the fallback.
+    def _exe_asset(rel):
+        for asset in (rel or {}).get("assets") or []:
             if str(asset.get("name", "")).lower() == "phoneremote.exe":
-                info["exe_url"] = asset.get("browser_download_url")
-                info["exe_size"] = asset.get("size")
-        if info["exe_url"]:
-            info["exe_download"] = "/api/update/download-exe"
+                return asset.get("browser_download_url"), asset.get("size")
+        return None, None
+
+    try:
+        rel = json.loads(http_get(rolling_release_url(slug), limit=1024 * 1024))
+        url, size = _exe_asset(rel)
+        if url:
+            info.update(exe_url=url, exe_size=size, rolling=True,
+                        release_name=rel.get("name") or rel.get("tag_name"),
+                        release_notes=(rel.get("body") or "")[:1500])
     except Exception:
-        log.info("No GitHub release info available (fine if you run from source).")
+        log.info("No rolling latest-build release yet (fine if you run from source).")
+    if not info.get("exe_url"):
+        try:
+            rel = json.loads(http_get(release_api_url(slug), limit=1024 * 1024))
+            url, size = _exe_asset(rel)
+            info["release_name"] = rel.get("name") or rel.get("tag_name")
+            info["release_notes"] = (rel.get("body") or "")[:1500]
+            if url:
+                info.update(exe_url=url, exe_size=size)
+        except Exception:
+            log.info("No GitHub release info available (fine if you run from source).")
+    if info.get("exe_url"):
+        info["exe_download"] = "/api/update/download-exe"
     return info
 
 def validate_new_code(code):
@@ -1664,13 +1687,41 @@ def restart_app(delay=1.5):
     threading.Timer(delay, lambda: os._exit(0)).start()
     return True
 
+def _refresh_helper_files(slug, branch='main'):
+    """Best-effort: stage the newest GetUpdate.bat (as GetUpdate_new.bat) and VERSION
+    next to the app, so the PC-side updater stays current too. A running batch file
+    must not be rewritten underneath cmd.exe, hence the _new name; the new
+    GetUpdate.bat installs itself as GetUpdate.bat when next run. Never raises."""
+    try:
+        bat = http_get(f"https://raw.githubusercontent.com/{slug}/{branch}/GetUpdate.bat", limit=64 * 1024)
+        if bat.lstrip().lower().startswith("@echo off"):
+            data = bat.replace("\r\n", "\n").replace("\n", "\r\n").encode('utf-8')
+            _write_exact(os.path.join(APP_DIR, "GetUpdate_new.bat"), data)
+            log.info("Staged newest GetUpdate.bat as GetUpdate_new.bat (run it once to activate).")
+    except Exception as e:
+        log.info("GetUpdate.bat refresh skipped (%s)", e)
+    try:
+        ver = http_get(raw_main_version_url(slug, branch), limit=256).strip().splitlines()[0][:32]
+        vpath = os.path.join(APP_DIR, "VERSION")
+        current = ""
+        try:
+            with open(vpath, encoding='utf-8') as fh:
+                current = fh.read().strip()
+        except Exception:
+            pass
+        if ver and ver != current and re.fullmatch(r"[0-9][0-9A-Za-z.\-]*", ver):
+            _write_exact(vpath, (ver + "\n").encode('utf-8'))
+    except Exception:
+        pass
+
 def apply_update_from_github(branch='main'):
     """Download the newest PhoneRemote.py from GitHub, verify it, install it, restart. Never raises."""
     slug = repo_slug()
     if not slug:
         return False, "No update repository configured."
     if getattr(sys, 'frozen', False):
-        return False, "This copy is an EXE build — use the Download button to get the new PhoneRemote.exe."
+        _refresh_helper_files(slug, branch)
+        return False, "This copy is an EXE build — use Download EXE (it installs and restarts automatically)."
     try:
         code = http_get(raw_source_url(slug, branch))
     except Exception as e:
@@ -1680,8 +1731,10 @@ def apply_update_from_github(branch='main'):
     if not new_ver:
         return False, "Downloaded file has no VERSION line — refusing to install."
     if not is_newer_version(new_ver):
+        _refresh_helper_files(slug, branch)
         return False, f"Already up to date (v{VERSION})."
     ok, msg = apply_new_source(code)
+    _refresh_helper_files(slug, branch)
     if ok:
         log.info("Updated v%s -> v%s from GitHub.", VERSION, new_ver)
         return True, f"Updated to v{new_ver}! Restarting..."
@@ -1711,6 +1764,12 @@ def download_release_exe(dest_dir=None):
                 f.write(chunk)
         if total < 1024 * 1024:  # a real PyInstaller build is many MB
             raise ValueError("downloaded file is too small to be a valid EXE")
+        expected = info.get("exe_size")
+        if expected and total != expected:
+            raise ValueError(f"downloaded EXE size mismatch ({total} != {expected} bytes) — refusing to install")
+        with open(target, 'rb') as fh:
+            if fh.read(2) != b'MZ':
+                raise ValueError("downloaded file is not a Windows EXE (bad MZ header) — refusing to install")
     except Exception as e:
         log.exception("EXE download failed")
         try:
@@ -1719,29 +1778,66 @@ def download_release_exe(dest_dir=None):
             pass
         return False, f"Download failed ({e}).", None
     log.info("Downloaded %s (%d bytes)", target, total)
-    return True, (f"Saved {os.path.basename(target)} ({total // (1024 * 1024)} MB). "
-                  "Close this app, delete the old PhoneRemote.exe, rename the new file to "
-                  "PhoneRemote.exe, then run it."), target
+    return True, (f"Downloaded the newest PhoneRemote.exe ({total // (1024 * 1024)} MB) from GitHub."), target
 
 def update_exe_in_place(path):
-    """Swap a downloaded EXE over the running one via a detached helper (Windows only)."""
+    """Swap a downloaded EXE over the running one via a detached helper (Windows only).
+
+    The helper waits for this process to exit, copies the new EXE over the old one,
+    and only then deletes the download and relaunches. Every step is logged to
+    update.log next to the EXE so a failed swap is diagnosable after the fact.
+    """
     if sys.platform != "win32" or not getattr(sys, 'frozen', False):
         return False
     cur = sys.executable
     bat = os.path.join(APP_DIR, "_swap_exe.bat")
+    logf = os.path.join(APP_DIR, "update.log")
     try:
         with open(bat, 'w', encoding='utf-8') as f:
-            f.write('@echo off\r\ntimeout /t 3 /nobreak >nul\r\n')
-            f.write(f'copy /y "{path}" "{cur}"\r\n')
-            f.write(f'del "{path}"\r\n')
-            f.write(f'start "" "{cur}"\r\n')
+            f.write('@echo off\r\n')
+            f.write('timeout /t 6 /nobreak >nul\r\n')  # app exits ~4s in (lets its HTTP reply flush first)
+            f.write(f'echo [%DATE% %TIME%] Swapping in new EXE... >> "{logf}"\r\n')
+            f.write(f'copy /y "{path}" "{cur}" >> "{logf}" 2>&1\r\n')
+            f.write('if not errorlevel 1 (\r\n')
+            f.write(f'    echo [%DATE% %TIME%] Swap OK, relaunching. >> "{logf}"\r\n')
+            f.write(f'    del "{path}" >> "{logf}" 2>&1\r\n')
+            f.write(f'    start "" "{cur}"\r\n')
+            f.write(') else (\r\n')
+            f.write(f'    echo [%DATE% %TIME%] Swap FAILED (old EXE kept), relaunching old. >> "{logf}"\r\n')
+            f.write(f'    start "" "{cur}"\r\n')
+            f.write(')\r\n')
             f.write('del "%~f0"\r\n')
         subprocess.Popen([bat], creationflags=0x08000000, close_fds=True)
-        threading.Timer(1.0, lambda: os._exit(0)).start()
+        threading.Timer(4.0, lambda: os._exit(0)).start()
         return True
     except Exception:
         log.exception("update_exe_in_place failed")
         return False
+
+def install_downloaded_exe(path):
+    """Install a downloaded PhoneRemote.exe. Returns (ok, msg).
+
+    Frozen (running as the EXE): swap in place via the detached helper and restart.
+    From source (python PhoneRemote.py): copy over the PhoneRemote.exe next to this
+    file (backing up the old one) — used by GetUpdate.bat, which has already closed
+    the running app, so nothing is locked.
+    """
+    if getattr(sys, 'frozen', False):
+        if update_exe_in_place(path):
+            return True, "New EXE installed — restarting..."
+        return False, "Could not swap in the new EXE automatically (see update.log next to the app)."
+    dest = os.path.join(APP_DIR, "PhoneRemote.exe")
+    try:
+        if os.path.exists(dest):
+            backup = dest + f".bak-{datetime.datetime.now():%Y%m%d%H%M%S}"
+            shutil.copy2(dest, backup)
+            log.info("Backed up current PhoneRemote.exe to %s", backup)
+        shutil.copy2(path, dest)
+        os.remove(path)
+        return True, f"Installed the newest PhoneRemote.exe -> {dest}"
+    except Exception as e:
+        log.exception("install_downloaded_exe failed")
+        return False, f"Could not install the downloaded EXE: {e}"
 
 # ---------------------------------------------------------------- input helpers
 def do_combo(n):
@@ -4454,7 +4550,9 @@ def api_update_download_exe():
     ok, msg, path = download_release_exe()
     replaced = False
     if ok and get_json_safe().get("install") and path:
-        replaced = update_exe_in_place(path)
+        replaced, msg = install_downloaded_exe(path)
+        if not replaced:
+            return jsonify(ok=False, msg=msg, path=path, restarted=False)
     return jsonify(ok=ok, msg=msg, path=path, restarted=replaced)
 
 @app.route("/api/update/exe")
@@ -4531,6 +4629,7 @@ def parse_args(argv=None):
     p.add_argument('--no-firewall', action='store_true', help='Skip firewall rule')
     p.add_argument('--check-update', action='store_true', help='Check GitHub for a newer version and exit')
     p.add_argument('--update', action='store_true', help='Download the newest version from GitHub, install it and exit')
+    p.add_argument('--update-exe', action='store_true', help='Download the newest PhoneRemote.exe from GitHub and install it, then exit')
     p.add_argument('--list-devices', action='store_true', help='List trusted devices and exit')
     p.add_argument('--forget-device', default=None, metavar='ID', help='Revoke a trusted device by id (or "all")')
     p.add_argument('--send', default=None, metavar='URL_OR_TEXT', help='Send a link or text to connected devices and exit')
@@ -4539,7 +4638,9 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 def run_cli_command(args):
-    """Maintenance commands that run and exit (no server). Returns True if handled."""
+    """Maintenance commands that run and exit (no server).
+    Returns True (handled, succeeded), False (handled, FAILED — CLI exits 1, which is
+    what GetUpdate.bat checks) or None (nothing to do, start the app normally)."""
     if args.list_devices:
         devs = public_trusted_devices()
         if not devs:
@@ -4569,7 +4670,7 @@ def run_cli_command(args):
         path = safe_path(args.send_file)
         if not path or not os.path.isfile(path):
             print("File not found (must be inside your home folder):", args.send_file)
-            return True
+            return False
         add_share("file", os.path.relpath(path, home_root()).replace("\\", "/"),
                   name=os.path.basename(path), size=os.path.getsize(path))
         print("Offered to connected devices:", os.path.basename(path))
@@ -4578,19 +4679,30 @@ def run_cli_command(args):
         info = check_for_update()
         if not info.get("ok"):
             print("Update check failed:", info.get("error"))
-        else:
-            print(f"Installed: v{info['current']}   Latest: v{info['latest']}")
-            print("Update available! Run: python PhoneRemote.py --update" if info["newer"] else "Already up to date.")
-            if info.get("exe_url"):
-                print("EXE download:", info["exe_url"])
-            if info.get("release_url"):
-                print("Releases:", info["release_url"])
+            return False
+        print(f"Installed: v{info['current']}   Latest: v{info['latest']}")
+        print("Update available! Run: python PhoneRemote.py --update" if info["newer"] else "Already up to date.")
+        if info.get("exe_url"):
+            print("EXE download:", info["exe_url"])
+        if info.get("release_url"):
+            print("Releases:", info["release_url"])
         return True
     if args.update:
         ok, msg = apply_update_from_github()
         print(msg)
-        return True
-    return False
+        if not ok and getattr(sys, 'frozen', False):
+            print("Tip: from the EXE use --update-exe (or Settings > Update System > Download EXE).")
+        # "Already up to date" is success for scripting purposes (GetUpdate.bat relies on it).
+        return True if (ok or "Already up to date" in msg) else False
+    if args.update_exe:
+        ok, msg, path = download_release_exe()
+        print(msg)
+        if not ok:
+            return False
+        ok, msg = install_downloaded_exe(path)
+        print(msg)
+        return ok
+    return None
 
 def keep_displays_awake():
     """While a device is watching, stop Windows powering displays off (#37).
@@ -4620,8 +4732,9 @@ def main():
     global SERVER_IP, SERVER_IPS, SERVER_PORT, PIN
     log.info("Phone Remote v%s starting (admin=%s).", VERSION, _is_admin())
     args = parse_args()
-    if run_cli_command(args):
-        return
+    cli_result = run_cli_command(args)
+    if cli_result is not None:
+        sys.exit(0 if cli_result else 1)
     if args.no_admin:
         os.environ["PHONEREMOTE_NO_ADMIN"] = "1"
     if args.pin:

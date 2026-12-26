@@ -95,7 +95,21 @@ jobs:
             dist/build-manifest.json
           retention-days: 90
 
-      # Only publish a Release when a tag like v6.2 is pushed.
+      # Rolling auto-update build: every merge to main refreshes the `latest-build`
+      # prerelease EXE, so the in-app updater (and GetUpdate.bat) can always pull the
+      # newest build straight from GitHub without anyone pushing a version tag.
+      - name: Publish rolling latest-build EXE
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload latest-build dist/PhoneRemote.exe dist/build-manifest.json --clobber \
+            || gh release create latest-build dist/PhoneRemote.exe dist/build-manifest.json \
+                 --prerelease --title "Latest build (auto from main)" \
+                 --notes "Rolling automated build of main at ${{ github.sha }}. The app updater pulls PhoneRemote.exe from here; tagged releases remain the stable channel."
+
+      # Only publish a stable Release when a tag like v6.2 is pushed.
       - name: Publish release asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -110,6 +124,6 @@ jobs:
 
             **Install:** download `PhoneRemote.exe`, double-click it. The PIN and your addresses appear in the window.
 
-            **Update an existing install:** open the app -> Settings -> Update System -> Download EXE (or just download the file here and replace the old one).
+            **Update an existing install:** open the app -> Settings -> Update System -> Download EXE — it downloads and installs this EXE over the running one automatically. Or run `GetUpdate.bat` next to the app.
 
             Trusted devices (auto-login) and settings are stored in `PhoneRemote_settings.json` next to the EXE and are kept across updates.
