@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Security hardening: validated input, PIN no longer exposed, symlink-proof file jail
+- **Malformed input no longer crashes or fakes success:** `/api/key`, `/api/media`, `/api/custom`, `/api/combo`, `/api/launch`, `/api/type` and `/api/setting` now validate field types (and known key/combo/media names) and return `400` instead of a 500 (`TypeError: unhashable type: 'list'`) or a false `{"ok": true}` for a press that never happened.
+- **The PIN is no longer sent to devices:** `/api/settings` strips `pin` (changing it was already forbidden; now it cannot be read either). The PIN remains visible on the PC itself (tray menu / popup window).
+- **File jail resolves symlinks fully:** `safe_path` now checks the fully-resolved path, so a symlinked folder inside home (`link/secret.txt` → outside) can no longer escape the jail for browsing or downloads. Symlinks that resolve back inside home still work.
+- **Quote-safe UI escaping:** the page's `esc()` now also escapes `"` and `'`, and values placed inside inline `onclick` JavaScript strings (file/device names, shared text and links) go through a new `escJs()` — a filename like `O'Brien.pdf` no longer breaks its button or injects markup. Shared links are also scheme-checked (`http(s)://`) before becoming clickable.
+
 ## 6.17 — 2026-12-25
 
 ### Tablet becomes the extra screen by default; binary frames (#37)

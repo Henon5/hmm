@@ -1834,3 +1834,97 @@ def test_v617_source_guards():
     assert "monExplicit=true" in src
     assert "def keep_displays_awake" in src and "SetThreadExecutionState" in src
     assert "loadMonitors(true)" in src and "list_monitors(force=False)" in src
+
+
+# ================================================================ security hardening pass
+def test_settings_never_exposes_pin(client):
+    """The PIN must not be readable by an authenticated device."""
+    tok = pr.issue_token()
+    d = client.get("/api/settings", headers={"X-Auth-Token": tok}).get_json()
+    assert "pin" not in d
+
+
+def test_malformed_input_types_return_400_not_500(client):
+    """Wrong-typed JSON fields used to 500 (unhashable list) or fake success."""
+    h = {"X-Auth-Token": pr.issue_token()}
+    cases = [
+        ("/api/key", {"key": ["enter"]}),
+        ("/api/media", {"action": {"action": "play"}}),
+        ("/api/custom", {"keys": "ctrl"}),
+        ("/api/custom", {"keys": [["ctrl"]]}),
+        ("/api/launch", {"app": ["calc"]}),
+        ("/api/type", {"text": ["hello"]}),
+        ("/api/combo", {"combo": ["ctrl_c"]}),
+        ("/api/setting", {"key": ["resolution"], "value": "720p"}),
+        ("/api/setting", {"key": "resolution", "value": ["720p"]}),
+    ]
+    for path, body in cases:
+        r = client.post(path, json=body, headers=h)
+        assert r.status_code == 400, (path, body, r.status_code, r.data[:200])
+        assert r.get_json()["ok"] is False
+
+
+def test_unknown_key_combo_and_media_return_400(client):
+    """Unknown names must not report success when nothing was pressed."""
+    h = {"X-Auth-Token": pr.issue_token()}
+    for path, body in [("/api/key", {"key": "bogus"}),
+                       ("/api/combo", {"combo": "bogus"}),
+                       ("/api/media", {"action": "bogus"})]:
+        r = client.post(path, json=body, headers=h)
+        assert r.status_code == 400, (path, r.status_code)
+        assert r.get_json()["ok"] is False
+
+
+def test_valid_key_type_and_custom_still_work(client, monkeypatch):
+    monkeypatch.setattr(pr, "instant_paste", lambda t: None, raising=False)
+    monkeypatch.setattr(pr, "type_direct", lambda t: None, raising=False)
+    h = {"X-Auth-Token": pr.issue_token()}
+    assert client.post("/api/key", json={"key": "enter"}, headers=h).status_code == 200
+    assert client.post("/api/type", json={"text": "hello"}, headers=h).status_code == 200
+    assert client.post("/api/custom", json={"keys": ["ctrl", "a"]}, headers=h).status_code == 200
+
+
+def _symlink_into(parent, target, name):
+    try:
+        (parent / name).symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not available/permitted on this platform")
+
+
+def test_safe_path_rejects_symlink_dir_escape(client, tmp_path, monkeypatch):
+    """A symlinked folder inside home must not expose files outside home."""
+    home = tmp_path / "home"; outside = tmp_path / "outside"
+    home.mkdir(); outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+    _symlink_into(home, outside, "link")
+    monkeypatch.setattr(pr, "home_root", lambda: str(home))
+    monkeypatch.setattr(pr, "inbox_dir", lambda: str(tmp_path))
+    assert pr.safe_path("link/secret.txt") is None
+    assert pr.safe_path("link") is None
+    assert pr.list_directory("link") is None
+    h = {"X-Auth-Token": pr.issue_token()}
+    r = client.get("/api/files/download?path=link/secret.txt", headers=h)
+    assert r.status_code == 404
+
+
+def test_safe_path_allows_symlink_inside_home(tmp_path, monkeypatch):
+    """Symlinks that resolve back inside home keep working."""
+    home = tmp_path / "home"; docs = home / "docs"
+    docs.mkdir(parents=True)
+    (docs / "a.txt").write_text("hi", encoding="utf-8")
+    _symlink_into(home, docs, "alias")
+    monkeypatch.setattr(pr, "home_root", lambda: str(home))
+    p = pr.safe_path("alias/a.txt")
+    assert p is not None and os.path.isfile(p)
+    listing = pr.list_directory("alias")
+    assert listing is not None and listing["items"][0]["name"] == "a.txt"
+
+
+def test_embedded_js_escapes_quotes(client):
+    """esc() must escape quotes; inline handlers must use escJs() for JS strings."""
+    body = client.get("/").data.decode("utf-8")
+    assert "&quot;" in body and "&#39;" in body
+    assert "function escJs(" in body
+    assert "onclick=\"browseFiles('${esc(" not in body
+    assert "onclick=\"copyText('${esc(" not in body
+    assert "onclick=\"renameDevice('${esc(" not in body
